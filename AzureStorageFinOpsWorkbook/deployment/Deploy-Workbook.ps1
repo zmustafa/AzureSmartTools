@@ -38,8 +38,8 @@ param(
     [string]$Location = '',
 
     [Parameter(Mandatory = $false)]
-    [ValidateSet(7, 30, 60, 90, 180)]
-    [int]$DefaultObservationDays = 30,
+    [ValidateSet(1, 3, 7, 30, 60, 90, 180)]
+    [int]$DefaultObservationDays = 1,
 
     [Parameter(Mandatory = $false)]
     [string]$DefaultPricingRegion = 'eastus2',

@@ -12,7 +12,7 @@
       "value": ""
     },
     "defaultObservationDays": {
-      "value": 30
+      "value": 1
     },
     "defaultPricingRegion": {
       "value": "eastus2"

@@ -18,13 +18,15 @@
 | UI Pill Label (`Parameter Name`) | Bar | Default | Guidance |
 |---|---|---|---|
 | `Workspace` (`Workspace`) | Top Bar | Deployed workspace | Target Log Analytics Workspace containing `StorageBlobLogs`. |
-| `Period` (`ObservationPeriod`) | Top Bar | `Last 30 days` | Supports `7d`, `30d`, `60d`, `90d`, `180d`, or Custom range. Use $\ge 30\text{d}$ in production for seasonal stability. |
-| `Subscription` / `Storage Account` / `Container` | Top Bar | `All` | Multi-select cascading filters populated dynamically from `StorageBlobLogs`. |
+| `Period` (`ObservationPeriod`) | Top Bar | `Last 24 hours` | Supports `1h`–`180d` or Custom range; narrow to specific Storage Accounts before selecting multi-week windows on high-volume workspaces. |
+| `Subscription` / `Storage Account` | Top Bar | `All` | Multi-select cascading filters populated via Azure Resource Graph. |
 | `Current Tier` / `Target Tier` | Top Bar | `All` | Filter views to specific source or recommended destination tiers. |
 | `Region` / `Redundancy` / `Currency` | Top Bar | `eastus2` / `LRS` / `USD` | Retail pricing baseline (Resource Graph SKU redundancy overrides `Redundancy` automatically). |
 | `Min Savings ($/mo)` (`MinimumMonthlySavings`) | Top Bar | `1` | Minimum recurring monthly savings per blob (`0.01` or `0.001` can be used when analyzing small sub-GiB blobs). |
 | `Horizon (Mo)` (`ProjectionMonths`) | Top Bar | `12` | Horizon over which recurring savings must outweigh one-time transition & early-deletion fees. |
+| `Scan Mode` (`ScanMode`) | Top Bar | `Auto (Fast)` | Bounds scan volume automatically on high-throughput workspaces; switch to `Full Window` for uncapped scans. |
 | `Advanced & Rates` (`ShowAdvanced`) | Top Bar | `Hide` | Set to `Show` to reveal advanced FinOps controls and custom EA/MCA rate override inputs. |
+| `Container Filter` (`Container`) | Advanced | *(empty)* | Optional comma-separated container / filesystem filter (`empty` = all containers). |
 | `Blob Filter` (`BlobFilter`) | Advanced | *(empty)* | Optional case-insensitive substring filter on decoded blob path. |
 | `Min Savings (%)` (`MinimumSavingsPercent`) | Advanced | `10` | Minimum percentage reduction relative to current monthly operating cost. |
 | `Min Confidence` (`MinimumConfidence`) | Advanced | `Medium` | Minimum evidence quality (`High`, `Medium`, `Low`) required for actionable recommendations. |

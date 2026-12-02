@@ -248,20 +248,21 @@ Audits every active rate (`$/GiB-month`, `$/GiB retrieved`, `$/10k Read/Write/Li
 | UI Pill Label (`Parameter Name`) | Default | Description |
 |---|---|---|
 | `Workspace` (`Workspace`) | Deployed workspace | Target Log Analytics Workspace containing `StorageBlobLogs`. |
-| `Period` (`ObservationPeriod`) | `Last 30 days` | Lookback window (`7d`, `30d`, `60d`, `90d`, `180d`, or custom range). |
-| `Subscription` (`Subscription`) | `All` | Cascading multi-select subscription filter discovered from workspace logs. |
-| `Storage Account` (`StorageAccount`) | `All` | Cascading multi-select Storage Account filter. |
-| `Container` (`Container`) | `All` | Cascading multi-select Blob Container / ADLS filesystem filter. |
+| `Period` (`ObservationPeriod`) | `Last 24 hours` | Lookback window (`1h`, `4h`, `12h`, `24h`, `3d`, `7d`, `14d`, `30d`, `60d`, `90d`, `180d`, or custom range). |
+| `Subscription` (`Subscription`) | `All` | Multi-select subscription filter populated via Azure Resource Graph. |
+| `Storage Account` (`StorageAccount`) | `All` | Cascading multi-select Storage Account filter populated via Azure Resource Graph. |
 | `Current Tier` / `Target Tier` | `All` | Filter results to specific source or recommended destination tiers. |
 | `Region` / `Redundancy` / `Currency` | `eastus2` / `LRS` / `USD` | Retail pricing baseline (per-account SKU redundancy from Resource Graph overrides `Redundancy` automatically). |
 | `Min Savings ($/mo)` (`MinimumMonthlySavings`) | `1` | Minimum recurring monthly dollar savings per blob (`0.01` or `0.001` can be used for small-object analysis). |
 | `Horizon (Mo)` (`ProjectionMonths`) | `12` | Payback horizon over which recurring savings must exceed one-time transition & early-deletion costs. |
+| `Scan Mode` (`ScanMode`) | `Auto (Fast)` | Automatically bounds lookback volume on high-throughput workspaces when `Storage Account = All`; set to `Full Window` for uncapped scans. |
 | `Advanced & Rates` (`ShowAdvanced`) | `Hide` | Toggle to `Show` to reveal advanced FinOps thresholds and custom EA/MCA rate overrides. |
 
 ### Advanced Thresholds & Custom Rate Overrides (`Advanced & Rates = Show`)
 
 | UI Pill Label (`Parameter Name`) | Default | Description |
 |---|---|---|
+| `Container Filter` (`Container`) | *(empty)* | Optional comma-separated container / filesystem filter (`empty` = all containers). |
 | `Blob Filter` (`BlobFilter`) | *(empty)* | Case-insensitive substring filter on decoded blob path across all tabs. |
 | `Min Savings (%)` (`MinimumSavingsPercent`) | `10` | Minimum percentage reduction vs. current monthly operating cost. |
 | `Min Confidence` (`MinimumConfidence`) | `Medium` | Minimum evidence tier (`High`, `Medium`, `Low`) required for actionable recommendations. |

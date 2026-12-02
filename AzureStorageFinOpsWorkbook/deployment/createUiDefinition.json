@@ -55,16 +55,24 @@
         "name": "defaultObservationDays",
         "type": "Microsoft.Common.DropDown",
         "label": "Default Observation Window",
-        "defaultValue": "Last 30 days (Recommended)",
+        "defaultValue": "Last 24 hours (Fastest Initial Load)",
         "toolTip": "Default historical lookback period for StorageBlobLogs when opening the Workbook.",
         "constraints": {
           "allowedValues": [
+            {
+              "label": "Last 24 hours (Fastest Initial Load)",
+              "value": "1"
+            },
+            {
+              "label": "Last 3 days",
+              "value": "3"
+            },
             {
               "label": "Last 7 days",
               "value": "7"
             },
             {
-              "label": "Last 30 days (Recommended)",
+              "label": "Last 30 days",
               "value": "30"
             },
             {
