@@ -1,0 +1,46 @@
+// ============================================================================
+// Query 05: Container Discovery (Cascading Filter Source)
+// Purpose:  Discovers observed containers within selected storage accounts,
+//           properly stripping quoted ObjectKey prefixes and URL encodings,
+//           and excluding account-level service operations.
+// ============================================================================
+let ObservationWindow = 30d;
+let AccountFilter = dynamic([]); // Empty = All accounts (lowercase _ResourceId or AccountName)
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, AccountName: string,
+    OperationName: string, ObjectKey: string, Uri: string
+)[];
+union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated > ago(ObservationWindow)
+    | project TimeGenerated,
+              _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]),
+              AccountName = tostring(AccountName),
+              OperationName = tostring(OperationName),
+              ObjectKey = tostring(ObjectKey),
+              Uri = tostring(Uri)
+)
+| where array_length(AccountFilter) == 0 or _ResourceId in (AccountFilter) or tolower(AccountName) in (AccountFilter)
+| extend CleanObjectKey = trim(@'["\s]+', ObjectKey)
+| extend ParsedUri = parse_url(Uri)
+| extend RawKeyNoSlash = trim_start("/", CleanObjectKey)
+| extend KeyRelativePath = iff(
+    isnotempty(RawKeyNoSlash) and isnotempty(AccountName) and tolower(RawKeyNoSlash) startswith strcat(tolower(AccountName), "/"),
+    substring(RawKeyNoSlash, strlen(AccountName) + 1),
+    iff(tolower(RawKeyNoSlash) == tolower(AccountName), "", iff(isnotempty(RawKeyNoSlash), RawKeyNoSlash, trim_start("/", tostring(ParsedUri.Path))))
+)
+| extend SlashIdx = indexof(KeyRelativePath, "/")
+| extend RawContainer = iff(SlashIdx < 0, KeyRelativePath, substring(KeyRelativePath, 0, SlashIdx))
+| extend IsAccountLevelOp = isempty(RawContainer) or OperationName in (
+    "ListContainers", "ListFilesystems", "GetAccountInformation",
+    "GetBlobServiceProperties", "SetBlobServiceProperties", "GetBlobServiceStats", "GetUserDelegationKey"
+)
+| where not(IsAccountLevelOp)
+| extend ContainerName = url_decode(RawContainer)
+| where isnotempty(ContainerName) and not(ContainerName in ("$logs", "$blobchangefeed"))
+| summarize
+    ObservedOperations = count(),
+    FirstObservedUtc = min(TimeGenerated),
+    LastObservedUtc = max(TimeGenerated)
+    by StorageAccountResourceId = _ResourceId, AccountName, ContainerName
+| order by AccountName asc, ContainerName asc

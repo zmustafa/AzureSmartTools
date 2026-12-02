@@ -1,0 +1,239 @@
+// ============================================================================
+// Query 09: Blob-Level Usage Metrics & Monthly Projection Aggregation
+// Purpose:  Calculates historical usage metrics and monthly projections
+//           (30.4375 / EffectiveObservationDays) for each observed blob,
+//           combining stable blob identity, size estimation, and tier evidence.
+// ============================================================================
+let WindowEnd = now();
+let RequestedDays = 30.0;
+let WindowStart = WindowEnd - totimespan(RequestedDays * 1d);
+let NormalizationFloorDays = 1.0; // Prevents sub-day burst division explosion; set 0.0417 (1h) for lab burst extrapolation
+let IncludeFailedOperations = true;
+let IncludeAssumedEstimates = false;
+let AssumedBlobSizeGB = 1.0;
+let UserAssumedDefaultTier = "";
+let OpMap = datatable(OperationName: string, BillingCategory: string, CountsRetrievalBytes: bool, CountsWriteBytes: bool)
+[
+    "GetBlob","Read",true,false, "QueryBlobContents","Read",true,false, "ReadFile","Read",true,false,
+    "GetFileProperties","Read",false,false, "GetPathStatus","Read",false,false, "GetPathAccessControl","Read",false,false,
+    "PutBlob","Write",false,true, "PutBlobFromURL","Write",false,true, "PutBlock","Write",false,true,
+    "PutBlockFromURL","Write",false,false, "PutBlockList","Write",false,false, "AppendBlock","Write",false,true,
+    "AppendBlockThroughCopy","Write",false,false, "SealBlob","Write",false,false, "PutPage","Write",false,true,
+    "CopyBlob","Write",false,false, "CopyBlobFromURL","Write",false,false, "UndeleteBlob","Write",false,false,
+    "CreatePathFile","Write",false,true, "AppendFile","Write",false,true, "FlushFile","Write",false,false,
+    "SetFileProperties","Write",false,false, "SetPathAccessControl","Write",false,false, "RenamePathFile","Write",false,false,
+    "GetBlobProperties","Other",false,false, "GetBlobMetadata","Other",false,false, "GetBlobTags","Other",false,false,
+    "GetBlockList","Other",false,false, "SetBlobProperties","Other",false,false, "SetBlobMetadata","Other",false,false,
+    "SetBlobTags","Other",false,false, "SetBlobExpiry","Other",false,false, "SnapshotBlob","Other",false,false,
+    "AcquireBlobLease","Other",false,false, "RenewBlobLease","Other",false,false, "ReleaseBlobLease","Other",false,false,
+    "BreakBlobLease","Other",false,false, "ChangeBlobLease","Other",false,false, "LeaseFile","Other",false,false,
+    "AbortCopyBlob","Other",false,false, "IncrementalCopyBlob","Other",false,false,
+    "SetBlobTier","TierChange",false,false,
+    "DeleteBlob","Free",false,false, "DeleteFile","Free",false,false
+];
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, _SubscriptionId: string, AccountName: string,
+    Location: string, OperationName: string, ObjectKey: string, Uri: string,
+    StatusCode: string, StatusText: string, AccessTier: string,
+    ContentLengthHeader: long, RequestBodySize: long, ResponseBodySize: long
+)[];
+let RawEvents = union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated,
+              _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]),
+              _SubscriptionId = tolower(tostring(column_ifexists("_SubscriptionId", ""))),
+              AccountName = tostring(AccountName),
+              Location = tolower(tostring(column_ifexists("Location", ""))),
+              OperationName = tostring(OperationName),
+              ObjectKey = tostring(ObjectKey),
+              Uri = tostring(Uri),
+              StatusCode = tostring(StatusCode),
+              StatusText = tostring(StatusText),
+              AccessTier = tostring(column_ifexists("AccessTier", "")),
+              DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", "")),
+              ContentLengthHeader = tolong(column_ifexists("ContentLengthHeader", long(0))),
+              RequestBodySize = tolong(RequestBodySize),
+              ResponseBodySize = tolong(ResponseBodySize)
+)
+| extend DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", ""));
+// Account-level log span for defensible monthly normalization
+let AccountSpan = RawEvents
+| summarize AccountEarliestLog = min(TimeGenerated), AccountLatestLog = max(TimeGenerated) by _ResourceId
+| extend RawAccountSpanDays = todouble(datetime_diff('second', AccountLatestLog, AccountEarliestLog)) / 86400.0
+| extend ObservationDays = round(max_of(NormalizationFloorDays, RawAccountSpanDays), 4)
+| extend IsShortObservation = RawAccountSpanDays < 7.0;
+let BlobScoped = RawEvents
+| extend CleanKey = trim(@'["\s]+', ObjectKey)
+| extend ParsedUri = parse_url(Uri)
+| extend QueryParams = ParsedUri.["Query Parameters"]
+| extend ResTypeParam = tolower(tostring(QueryParams.restype))
+| extend SnapshotParam = tostring(QueryParams.snapshot)
+| extend VersionIdParam = tostring(QueryParams.versionid)
+| extend FlushPositionBytes = tolong(QueryParams.position)
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(
+    isnotempty(RawNoSlash) and isnotempty(AccountName) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"),
+    substring(RawNoSlash, strlen(AccountName) + 1),
+    iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", tostring(ParsedUri.Path))))
+)
+| extend SlashIdx = indexof(RelPath, "/")
+| extend RawContainer = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx))
+| extend RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
+| where isnotempty(RawContainer) and isnotempty(RawBlob) and not(ResTypeParam in ("container", "filesystem"))
+| where not(OperationName in ("ListBlobs", "ListContainers", "CreateContainer", "DeleteContainer", "RestoreContainer", "FindBlobsByTags", "ListFilesystems", "ListFilesystemDir", "ListFilesystemFile", "GetContainerProperties", "GetContainerMetadata", "GetContainerACL", "SetContainerMetadata", "SetContainerACL", "CreateFilesystem", "DeleteFilesystem", "GetFilesystemProperties", "SetFilesystemProperties"))
+| extend ContainerName = url_decode(RawContainer)
+| extend BaseBlobPath = url_decode(RawBlob)
+| extend BlobQualifier = case(isnotempty(VersionIdParam), strcat("version:", VersionIdParam), isnotempty(SnapshotParam), strcat("snapshot:", SnapshotParam), "")
+| extend BlobPath = iff(isempty(BlobQualifier), BaseBlobPath, strcat(BaseBlobPath, " [", BlobQualifier, "]"))
+| extend BlobId = strcat(_ResourceId, "|", ContainerName, "|", BlobPath)
+| extend SubscriptionId = iff(isnotempty(_SubscriptionId), _SubscriptionId, tostring(split(_ResourceId, "/")[2]))
+| extend ResourceGroup = tostring(split(_ResourceId, "/")[4])
+| join kind=leftouter OpMap on OperationName
+| extend BillingCategory = coalesce(BillingCategory, "Unclassified")
+| extend IsSuccess = StatusCode in ("200", "201", "202", "204", "206", "304") or StatusText in~ ("Success", "PartialContent")
+| extend IsAuthFailure = StatusCode in ("401", "403") or StatusText has "Authorization"
+| extend IsPotentiallyBillableFailure = not(IsSuccess) and not(IsAuthFailure) and StatusCode startswith "4"
+| extend IsBillableOp = BillingCategory != "Free" and (IsSuccess or (IncludeFailedOperations and IsPotentiallyBillableFailure))
+| extend UploadBytes = iff(ContentLengthHeader > 0, ContentLengthHeader, coalesce(RequestBodySize, long(0)))
+| extend ExplicitBlobTier = iff(IsSuccess and OperationName in ("SetBlobTier","PutBlob","PutBlockList","CopyBlob","CopyBlobFromURL","FlushFile") and isnotempty(AccessTier), AccessTier, DestinationAccessTier)
+| extend
+    PutBlobTs = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, TimeGenerated, datetime(1970-01-01)),
+    PutBlobVal = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, UploadBytes, long(null)),
+    FullReadTs = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0, TimeGenerated, datetime(1970-01-01)),
+    FullReadVal = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0, ResponseBodySize, long(null)),
+    FlushPosTs = iff(StatusCode in ("200", "201") and OperationName == "FlushFile" and FlushPositionBytes > 0, TimeGenerated, datetime(1970-01-01)),
+    FlushPosVal = iff(StatusCode in ("200", "201") and OperationName == "FlushFile" and FlushPositionBytes > 0, FlushPositionBytes, long(null)),
+    LogTierTs = iff(IsSuccess and isnotempty(AccessTier), TimeGenerated, datetime(1970-01-01)),
+    LogTierVal = iff(IsSuccess and isnotempty(AccessTier), AccessTier, ""),
+    DestTierTs = iff(IsSuccess and isnotempty(ExplicitBlobTier), TimeGenerated, datetime(1970-01-01)),
+    DestTierVal = iff(IsSuccess and isnotempty(ExplicitBlobTier), ExplicitBlobTier, "");
+let Aggregated = BlobScoped
+| summarize
+    SuccessfulOpCount = countif(IsSuccess),
+    FirstObservedOperation = min(TimeGenerated),
+    LastObservedOperation = max(TimeGenerated),
+    LastObservedRead = maxif(TimeGenerated, IsSuccess and BillingCategory == "Read"),
+    LastObservedWrite = maxif(TimeGenerated, IsSuccess and BillingCategory == "Write"),
+    ReadOperationCount = countif(IsBillableOp and BillingCategory == "Read"),
+    WriteOperationCount = countif(IsBillableOp and BillingCategory == "Write"),
+    ListOperationCount = long(0), // Attributed at Container/Account level to prevent per-blob duplication
+    OtherOperationCount = countif(IsBillableOp and BillingCategory in ("Other", "TierChange", "Unclassified")),
+    UnclassifiedOperationCount = countif(BillingCategory == "Unclassified"),
+    FailedOperationCount = countif(not(IsSuccess)),
+    TotalReadBytes = sumif(coalesce(ResponseBodySize, long(0)), IsSuccess and coalesce(CountsRetrievalBytes, false)),
+    TotalWrittenBytes = sumif(UploadBytes, IsSuccess and coalesce(CountsWriteBytes, false)),
+    LastDeleteTime = maxif(TimeGenerated, IsSuccess and OperationName in ("DeleteBlob", "DeleteFile")),
+    LastMutatingWriteTime = maxif(TimeGenerated, IsSuccess and OperationName in ("PutBlob", "PutBlobFromURL", "PutBlockList", "AppendBlock", "AppendBlockThroughCopy", "PutPage", "CopyBlob", "CopyBlobFromURL", "FlushFile", "RenamePathFile")),
+    LastPutBlobTime = maxif(TimeGenerated, StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0),
+    arg_max(PutBlobTs, PutBlobVal),
+    LastFullReadTime = maxif(TimeGenerated, StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0),
+    arg_max(FullReadTs, FullReadVal),
+    LastFlushPosTime = maxif(TimeGenerated, StatusCode in ("200", "201") and OperationName == "FlushFile" and FlushPositionBytes > 0),
+    arg_max(FlushPosTs, FlushPosVal),
+    LastBlockCommitTime = maxif(TimeGenerated, StatusCode in ("200", "201") and OperationName in ("PutBlockList", "FlushFile")),
+    BlockCommitCount = countif(StatusCode in ("200", "201") and OperationName in ("PutBlockList", "FlushFile")),
+    HasPutBlockFromUrl = countif(IsSuccess and OperationName == "PutBlockFromURL") > 0,
+    LastSetBlobTierTime = maxif(TimeGenerated, IsSuccess and OperationName == "SetBlobTier"),
+    arg_max(LogTierTs, LogTierVal),
+    arg_max(DestTierTs, DestTierVal),
+    Location = take_anyif(Location, isnotempty(Location))
+    by BlobId, _ResourceId, SubscriptionId, ResourceGroup, AccountName, ContainerName, BlobPath;
+let BlockSums = BlobScoped
+| where StatusCode in ("200", "201", "202") and OperationName in ("PutBlock", "AppendFile")
+| join kind=inner (Aggregated | where isnotnull(LastBlockCommitTime) | project BlobId, LastBlockCommitTime) on BlobId
+| where TimeGenerated <= LastBlockCommitTime
+| summarize BlockSessionBytes = sum(UploadBytes) by BlobId;
+Aggregated
+| join kind=leftouter BlockSums on BlobId
+| join kind=leftouter AccountSpan on _ResourceId
+| extend IsCurrentlyDeleted = isnotnull(LastDeleteTime) and (isnull(LastMutatingWriteTime) or LastDeleteTime > LastMutatingWriteTime)
+| where SuccessfulOpCount > 0 and not(IsCurrentlyDeleted)
+| extend ValidPutBlob = isnotnull(LastPutBlobTime) and (isnull(LastMutatingWriteTime) or LastPutBlobTime >= LastMutatingWriteTime)
+| extend ValidFullRead = isnotnull(LastFullReadTime) and (isnull(LastMutatingWriteTime) or LastFullReadTime >= LastMutatingWriteTime)
+| extend ValidFlushPos = isnotnull(LastFlushPosTime) and (isnull(LastMutatingWriteTime) or LastFlushPosTime >= LastMutatingWriteTime)
+| extend ValidBlockSession = isnotnull(LastBlockCommitTime) and coalesce(BlockSessionBytes, long(0)) > 0 and BlockCommitCount == 1 and not(HasPutBlockFromUrl) and (isnull(LastMutatingWriteTime) or LastBlockCommitTime >= LastMutatingWriteTime)
+| extend EstimatedBlobSizeBytes = case(
+    ValidFullRead and ValidPutBlob and LastFullReadTime >= LastPutBlobTime, todouble(FullReadVal),
+    ValidPutBlob, todouble(PutBlobVal),
+    ValidFullRead, todouble(FullReadVal),
+    ValidFlushPos, todouble(FlushPosVal),
+    ValidBlockSession, todouble(BlockSessionBytes),
+    IncludeAssumedEstimates, round(AssumedBlobSizeGB * exp2(30), 0),
+    real(null)
+)
+| extend SizeConfidence = case(
+    (ValidFullRead and ValidPutBlob) or ValidPutBlob or ValidFullRead or ValidFlushPos, "High",
+    ValidBlockSession, "Medium",
+    IncludeAssumedEstimates, "Low",
+    "Insufficient Data"
+)
+| extend HasUnresolvedSetBlobTier = isnotnull(LastSetBlobTierTime) and isempty(DestTierVal) and (isnull(LastMutatingWriteTime) or LastSetBlobTierTime > LastMutatingWriteTime)
+| extend ObservedTier = case(
+    DestTierVal in~ ("Hot", "Cool", "Cold", "Archive"), strcat(toupper(substring(DestTierVal, 0, 1)), tolower(substring(DestTierVal, 1))),
+    HasUnresolvedSetBlobTier and isnotempty(UserAssumedDefaultTier), UserAssumedDefaultTier,
+    HasUnresolvedSetBlobTier, "Unknown",
+    LogTierVal in~ ("Hot", "Cool", "Cold", "Archive", "Premium", "Smart"), strcat(toupper(substring(LogTierVal, 0, 1)), tolower(substring(LogTierVal, 1))),
+    isnotempty(UserAssumedDefaultTier), UserAssumedDefaultTier,
+    "Unknown"
+)
+| extend TierConfidence = case(
+    isnotempty(DestTierVal), "High",
+    not(HasUnresolvedSetBlobTier) and LogTierVal in~ ("Hot", "Cool", "Cold"), "Medium",
+    isnotempty(UserAssumedDefaultTier), "Low",
+    "Insufficient Data"
+)
+| extend ObservationDays = coalesce(ObservationDays, max_of(NormalizationFloorDays, RequestedDays))
+| extend MonthlyFactor = 30.4375 / ObservationDays
+| extend TotalReadGB = round(todouble(TotalReadBytes) / exp2(30), 6)
+| extend TotalWrittenGB = round(todouble(TotalWrittenBytes) / exp2(30), 6)
+| extend EstimatedBlobSizeGB = iff(isnull(EstimatedBlobSizeBytes), real(null), round(EstimatedBlobSizeBytes / exp2(30), 6))
+| extend DaysSinceLastObservedRead = iff(isnull(LastObservedRead), real(null), round(todouble(datetime_diff('second', WindowEnd, LastObservedRead)) / 86400.0, 2))
+| extend DaysSinceLastObservedWrite = iff(isnull(LastObservedWrite), real(null), round(todouble(datetime_diff('second', WindowEnd, LastObservedWrite)) / 86400.0, 2))
+| extend AverageDailyReadOperations = round(todouble(ReadOperationCount) / ObservationDays, 4)
+| extend AverageDailyWriteOperations = round(todouble(WriteOperationCount) / ObservationDays, 4)
+| extend AverageDailyReadGB = round(TotalReadGB / ObservationDays, 6)
+| extend ProjectedMonthlyReadOperations = round(todouble(ReadOperationCount) * MonthlyFactor, 2)
+| extend ProjectedMonthlyWriteOperations = round(todouble(WriteOperationCount) * MonthlyFactor, 2)
+| extend ProjectedMonthlyOtherOperations = round(todouble(OtherOperationCount) * MonthlyFactor, 2)
+| extend ProjectedMonthlyReadGB = round(TotalReadGB * MonthlyFactor, 6)
+| extend ProjectedMonthlyWriteGB = round(TotalWrittenGB * MonthlyFactor, 6)
+| project
+    BlobId,
+    SubscriptionId,
+    ResourceGroup,
+    StorageAccountResourceId = _ResourceId,
+    AccountName,
+    Location = iff(isnotempty(Location), Location, "unknown"),
+    ContainerName,
+    BlobPath,
+    FirstObservedOperation,
+    LastObservedOperation,
+    LastObservedRead,
+    LastObservedWrite,
+    DaysSinceLastObservedRead,
+    DaysSinceLastObservedWrite,
+    ReadOperationCount,
+    WriteOperationCount,
+    ListOperationCount,
+    OtherOperationCount,
+    FailedOperationCount,
+    TotalReadBytes,
+    TotalWrittenBytes,
+    TotalReadGB,
+    TotalWrittenGB,
+    EstimatedBlobSizeGB,
+    AverageDailyReadOperations,
+    AverageDailyWriteOperations,
+    AverageDailyReadGB,
+    ProjectedMonthlyReadOperations,
+    ProjectedMonthlyWriteOperations,
+    ProjectedMonthlyOtherOperations,
+    ProjectedMonthlyReadGB,
+    ProjectedMonthlyWriteGB,
+    ObservedTier,
+    SizeConfidence,
+    TierConfidence,
+    ObservationDays,
+    IsShortObservation = coalesce(IsShortObservation, false)
+| order by ProjectedMonthlyReadGB desc, EstimatedBlobSizeGB desc nulls last

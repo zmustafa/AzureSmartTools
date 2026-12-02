@@ -1,0 +1,47 @@
+// ============================================================================
+// Query 01: Schema Discovery & Required Column Verification
+// Purpose:  Inspects the active StorageBlobLogs table schema in the selected
+//           Log Analytics workspace and validates the presence and data types
+//           of required, optional, and non-standard/DCR-extended columns.
+// Schema:   StorageBlobLogs (Azure Monitor Logs built-in resource table)
+// Notes:    Standard StorageBlobLogs includes AccessTier and SourceAccessTier,
+//           but does NOT include DestinationAccessTier unless extended via a
+//           custom Data Collection Rule (DCR) transformation.
+// ============================================================================
+let ExpectedColumns = datatable(ColumnName: string, ExpectedType: string, RequirementLevel: string, FinOpsUsage: string)
+[
+    "TimeGenerated",         "datetime", "Required", "Observation window filtering, last read/write timestamps, retention span",
+    "_ResourceId",           "string",   "Required", "Canonical Azure resource ID (subscription, resource group, storage account)",
+    "_SubscriptionId",       "string",   "Optional", "Subscription identifier (also derivable from _ResourceId)",
+    "AccountName",           "string",   "Required", "Storage account name and ObjectKey prefix normalization",
+    "Location",              "string",   "Optional", "Azure region for regional pricing validation",
+    "Category",              "string",   "Required", "Diagnostic log category (StorageRead, StorageWrite, StorageDelete)",
+    "OperationName",         "string",   "Required", "REST / ADLS Gen2 operation mapped to FinOps billing category",
+    "OperationCount",        "int",      "Optional", "0-based sub-operation index within multi-step requests (do not sum directly)",
+    "ObjectKey",             "string",   "Required", "Quoted path \"/<account>/<container>/<blob>\" for stable blob identity",
+    "Uri",                   "string",   "Required", "Endpoint detection, structural query flags (comp/restype/position); SAS scrubbed",
+    "StatusCode",            "string",   "Required", "HTTP status code (200 full vs 206 partial vs 4xx billable failures)",
+    "StatusText",            "string",   "Required", "Operation outcome classification (Success, PartialContent, Auth failure)",
+    "ContentLengthHeader",   "long",     "Optional", "Request Content-Length header in bytes for upload size estimation",
+    "RequestBodySize",       "long",     "Required", "Bytes uploaded in PutBlob / PutBlock / AppendFile operations",
+    "ResponseBodySize",      "long",     "Required", "Bytes returned in GetBlob / ReadFile (full size on 200, retrieval volume on 200/206)",
+    "AccessTier",            "string",   "Optional", "Storage account default access tier logged by Azure Storage",
+    "SourceAccessTier",      "string",   "Optional", "Source access tier where populated on copy/tier operations",
+    "DestinationAccessTier", "string",   "Optional (Custom DCR Only)", "Not in standard StorageBlobLogs schema; checked safely via column_ifexists()",
+    "RehydratePriority",     "string",   "Optional", "Archive rehydration priority (Standard vs High)",
+    "LastModifiedTime",      "datetime", "Optional", "Returned object Last-Modified timestamp when single object returned"
+];
+let ActualSchema =
+    StorageBlobLogs
+    | getschema
+    | project ColumnName, ActualType = ColumnType, DataType = tostring(DataType);
+ExpectedColumns
+| join kind=leftouter ActualSchema on ColumnName
+| extend SchemaStatus = case(
+    isnotempty(ActualType) and ActualType == ExpectedType, "Present (Type Verified)",
+    isnotempty(ActualType), strcat("Present (Type: ", ActualType, ", Expected: ", ExpectedType, ")"),
+    RequirementLevel startswith "Required", "MISSING - Required",
+    "Absent (Handled via column_ifexists / fallback)"
+)
+| project ColumnName, RequirementLevel, ExpectedType, ActualType = coalesce(ActualType, "Not Present"), SchemaStatus, FinOpsUsage
+| order by RequirementLevel asc, ColumnName asc

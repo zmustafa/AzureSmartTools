@@ -1,0 +1,175 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/0.1.2-preview/CreateUIDefinition.MultiVm.json#",
+  "handler": "Microsoft.Azure.CreateUIDef",
+  "version": "0.1.2-preview",
+  "parameters": {
+    "config": {
+      "isWizard": false,
+      "basics": {
+        "description": "Deploy the **100% read-only Azure Storage Tier Optimization and FinOps Workbook** (`Microsoft.Insights/workbooks`) linked to an existing **Log Analytics Workspace** receiving `StorageBlobLogs` (`StorageRead`, `StorageWrite`, `StorageDelete`). Zero additional compute, storage, or automation infrastructure is created.",
+        "subscription": {
+          "resourceProviders": [
+            "Microsoft.Insights"
+          ]
+        },
+        "resourceGroup": {
+          "allowExisting": true
+        },
+        "location": {
+          "label": "Workbook Resource Region",
+          "resourceTypes": [
+            "Microsoft.Insights/workbooks"
+          ]
+        }
+      }
+    },
+    "basics": [
+      {
+        "name": "workspaceSelector",
+        "type": "Microsoft.Solutions.ResourceSelector",
+        "label": "Existing Log Analytics Workspace",
+        "toolTip": "Select the Log Analytics Workspace where your Storage Accounts send StorageBlobLogs.",
+        "resourceType": "Microsoft.OperationalInsights/workspaces",
+        "options": {
+          "filter": {
+            "subscription": "all",
+            "location": "all"
+          }
+        },
+        "visible": true
+      },
+      {
+        "name": "workbookDisplayName",
+        "type": "Microsoft.Common.TextBox",
+        "label": "Workbook Display Name",
+        "defaultValue": "Azure Storage Tier Optimization and FinOps",
+        "toolTip": "Friendly display name shown in the Azure Monitor Workbooks gallery.",
+        "constraints": {
+          "required": true,
+          "regex": "^.{3,128}$",
+          "validationMessage": "Display name must be between 3 and 128 characters."
+        },
+        "visible": true
+      },
+      {
+        "name": "defaultObservationDays",
+        "type": "Microsoft.Common.DropDown",
+        "label": "Default Observation Window",
+        "defaultValue": "Last 30 days (Recommended)",
+        "toolTip": "Default historical lookback period for StorageBlobLogs when opening the Workbook.",
+        "constraints": {
+          "allowedValues": [
+            {
+              "label": "Last 7 days",
+              "value": "7"
+            },
+            {
+              "label": "Last 30 days (Recommended)",
+              "value": "30"
+            },
+            {
+              "label": "Last 60 days",
+              "value": "60"
+            },
+            {
+              "label": "Last 90 days",
+              "value": "90"
+            },
+            {
+              "label": "Last 180 days",
+              "value": "180"
+            }
+          ],
+          "required": true
+        },
+        "visible": true
+      },
+      {
+        "name": "defaultPricingRegion",
+        "type": "Microsoft.Common.DropDown",
+        "label": "Default Retail Pricing Region",
+        "defaultValue": "East US 2 (eastus2)",
+        "toolTip": "Default Azure region used for retail storage pricing assumptions (changeable inside the Workbook at any time).",
+        "constraints": {
+          "allowedValues": [
+            {
+              "label": "East US 2 (eastus2)",
+              "value": "eastus2"
+            },
+            {
+              "label": "East US (eastus)",
+              "value": "eastus"
+            },
+            {
+              "label": "West US 2 (westus2)",
+              "value": "westus2"
+            },
+            {
+              "label": "Central US (centralus)",
+              "value": "centralus"
+            },
+            {
+              "label": "West Europe (westeurope)",
+              "value": "westeurope"
+            },
+            {
+              "label": "North Europe (northeurope)",
+              "value": "northeurope"
+            }
+          ],
+          "required": true
+        },
+        "visible": true
+      },
+      {
+        "name": "defaultRedundancy",
+        "type": "Microsoft.Common.DropDown",
+        "label": "Default Fallback Redundancy",
+        "defaultValue": "Locally-redundant storage (LRS)",
+        "toolTip": "Fallback storage redundancy profile when Azure Resource Graph account SKU metadata is unavailable.",
+        "constraints": {
+          "allowedValues": [
+            {
+              "label": "Locally-redundant storage (LRS)",
+              "value": "LRS"
+            },
+            {
+              "label": "Zone-redundant storage (ZRS)",
+              "value": "ZRS"
+            },
+            {
+              "label": "Geo-redundant storage (GRS)",
+              "value": "GRS"
+            }
+          ],
+          "required": true
+        },
+        "visible": true
+      },
+      {
+        "name": "defaultMinimumMonthlySavings",
+        "type": "Microsoft.Common.TextBox",
+        "label": "Default Minimum Monthly Savings ($/blob)",
+        "defaultValue": "1",
+        "toolTip": "Minimum recurring monthly savings ($) per blob required to surface an actionable tier recommendation (adjustable live in the Workbook).",
+        "constraints": {
+          "required": true,
+          "regex": "^\\d+(\\.\\d+)?$",
+          "validationMessage": "Enter a non-negative numeric dollar threshold (for example 1, 5, or 0.05)."
+        },
+        "visible": true
+      }
+    ],
+    "steps": [],
+    "outputs": {
+      "location": "[location()]",
+      "workspaceResourceId": "[basics('workspaceSelector').id]",
+      "workbookDisplayName": "[basics('workbookDisplayName')]",
+      "defaultObservationDays": "[int(basics('defaultObservationDays'))]",
+      "defaultPricingRegion": "[basics('defaultPricingRegion')]",
+      "defaultRedundancy": "[basics('defaultRedundancy')]",
+      "defaultCurrency": "USD",
+      "defaultMinimumMonthlySavings": "[basics('defaultMinimumMonthlySavings')]"
+    }
+  }
+}

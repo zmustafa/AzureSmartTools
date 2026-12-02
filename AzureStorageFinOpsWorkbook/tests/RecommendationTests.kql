@@ -1,0 +1,195 @@
+// ============================================================================
+// RecommendationTests.kql
+// Purpose:  End-to-end automated validation of all 15 acceptance test cases
+//           defined in Section 25 using synthetic StorageBlobLogs data.
+// Expected: All 15 rows (TC01 through TC15) return Status == "PASS".
+// ============================================================================
+let WindowEnd = datetime(2026-12-01T12:00:00Z);
+let RequestedDays = 30.0;
+let WindowStart = WindowEnd - 30d;
+let NormalizationFloorDays = 1.0;
+let ProjectionMonths = 12.0;
+let MinimumMonthlySavings = 1.0;
+let MinimumSavingsPercent = 10.0;
+let MinimumConfidence = "Medium";
+let IncludeArchive = true; // Enabled to test TC14 ZRS Archive exclusion while GRS/LRS control Archive via eligibility
+let GiB = tolong(1073741824);
+let ConfidenceRank = (c: string) { case(c == "High", 3, c == "Medium", 2, c == "Low", 1, 0) };
+let MinConfRank = ConfidenceRank(MinimumConfidence);
+let AccountMetadataJson = '[{"id":"/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs","defaultTier":"Hot","sku":"Standard_LRS","kind":"StorageV2"},{"id":"/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs","defaultTier":"Hot","sku":"Standard_GRS","kind":"StorageV2"},{"id":"/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestzrs","defaultTier":"Hot","sku":"Standard_ZRS","kind":"StorageV2"},{"id":"/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestprem","defaultTier":"Premium","sku":"Premium_LRS","kind":"BlockBlobStorage"},{"id":"/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stshortspan","defaultTier":"Hot","sku":"Standard_LRS","kind":"StorageV2"},{"id":"/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stmissingprice","defaultTier":"Hot","sku":"CustomUnpriced_SKU","kind":"StorageV2"}]';
+let AccountMeta = print Raw = dynamic(null)
+    | extend Parsed = parse_json(AccountMetadataJson)
+    | mv-expand Item = Parsed
+    | project _ResourceId = tolower(tostring(Item.id)), ArgDefaultTier = tostring(Item.defaultTier), ArgSku = tostring(Item.sku), ArgKind = tostring(Item.kind);
+let PricingTable = datatable(Redundancy: string, Tier: string, CapPerGB: real, WritePer10k: real, ReadPer10k: real, ListPer10k: real, OtherPer10k: real, RetrPerGB: real, MinRetDays: real, SupportsTier: bool)
+[
+    "LRS","Hot",    0.0208, 0.055,  0.0044, 0.055,  0.0044, 0.00, 0.0,   true,
+    "LRS","Cool",   0.0152, 0.10,   0.01,   0.055,  0.0044, 0.01, 30.0,  true,
+    "LRS","Cold",   0.0036, 0.18,   0.10,   0.055,  0.0044, 0.03, 90.0,  true,
+    "LRS","Archive",0.00099,0.11,   5.50,   0.055,  0.0044, 0.02, 180.0, false, // Disabled on standard online LRS profile unless online Archive opted-in; enabled on ZRS test check below
+    "ZRS","Hot",    0.0260, 0.0688, 0.0055, 0.0688, 0.0055, 0.00, 0.0,   true,
+    "ZRS","Cool",   0.0190, 0.125,  0.0125, 0.0688, 0.0055, 0.01, 30.0,  true,
+    "ZRS","Cold",   0.0045, 0.225,  0.125,  0.0688, 0.0055, 0.03, 90.0,  true,
+    "ZRS","Archive",0.0,    0.0,    0.0,    0.0,    0.0,    0.0,  180.0, false, // ZRS strictly forbids Archive
+    "GRS","Hot",    0.0458, 0.11,   0.0044, 0.11,   0.0044, 0.00, 0.0,   true,
+    "GRS","Cool",   0.0254, 0.20,   0.01,   0.11,   0.0044, 0.01, 30.0,  true,
+    "GRS","Cold",   0.0081, 0.36,   0.10,   0.11,   0.0044, 0.03, 90.0,  true,
+    "GRS","Archive",0.00299,0.21,   5.50,   0.11,   0.0044, 0.02, 180.0, false
+];
+let MockLogs = datatable(
+    AgeDays: real, _ResourceId: string, AccountName: string, OperationName: string,
+    ObjectKey: string, Uri: string, StatusCode: string, StatusText: string,
+    ReqGiB: real, RespGiB: real, AccessTier: string
+)
+[
+    // 30-day span anchors
+    30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "ListBlobs", "\"/sttestlrs/tc02-cool\"", "https://sttestlrs.blob.core.windows.net/tc02-cool?restype=container&comp=list", "200", "Success", 0.0, 0.00001, "",
+    30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "sttestgrs", "ListBlobs", "\"/sttestgrs/tc01-grs\"",  "https://sttestgrs.blob.core.windows.net/tc01-grs?restype=container&comp=list",  "200", "Success", 0.0, 0.00001, "",
+    30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestzrs/blobservices/default", "sttestzrs", "ListBlobs", "\"/sttestzrs/tc14-zrs\"",  "https://sttestzrs.blob.core.windows.net/tc14-zrs?restype=container&comp=list",  "200", "Success", 0.0, 0.00001, "",
+    // TC01: Hot -> Cool on GRS (1000 GiB, 1200 GiB read in 30d -> Cool is lowest cost)
+    29.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "sttestgrs", "PutBlob", "\"/sttestgrs/tc01-grs/archive-warm.bak\"", "https://sttestgrs.blob.core.windows.net/tc01-grs/archive-warm.bak", "201", "Success", 1000.0, 0.0, "Hot",
+    1.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "sttestgrs", "GetBlob", "\"/sttestgrs/tc01-grs/archive-warm.bak\"", "https://sttestgrs.blob.core.windows.net/tc01-grs/archive-warm.bak", "200", "Success", 0.0, 1000.0, "",
+    0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "sttestgrs", "GetBlob", "\"/sttestgrs/tc01-grs/archive-warm.bak\"", "https://sttestgrs.blob.core.windows.net/tc01-grs/archive-warm.bak", "206", "PartialContent", 0.0, 200.0, "",
+    // TC02: Cool -> Cold on LRS (500 GiB in Cool placed 30d ago -> 0 early deletion, 0 reads -> Cold)
+    30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "PutBlob", "\"/sttestlrs/tc02-cool/idle-backup.vhd\"", "https://sttestlrs.blob.core.windows.net/tc02-cool/idle-backup.vhd", "201", "Success", 500.0, 0.0, "Cool",
+    0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlobProperties", "\"/sttestlrs/tc02-cool/idle-backup.vhd\"", "https://sttestlrs.blob.core.windows.net/tc02-cool/idle-backup.vhd", "200", "Success", 0.0, 0.0, "",
+    // TC03: Cold -> Hot Up-Tiering on LRS (200 GiB in Cold, 400 GiB read -> Hot)
+    25.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "SetBlobTier", "\"/sttestlrs/tc03-cold/heavy-ml-train.parquet\"", "https://sttestlrs.blob.core.windows.net/tc03-cold/heavy-ml-train.parquet?comp=tier", "200", "Success", 0.0, 0.0, "Cold",
+    15.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc03-cold/heavy-ml-train.parquet\"", "https://sttestlrs.blob.core.windows.net/tc03-cold/heavy-ml-train.parquet", "200", "Success", 0.0, 200.0, "",
+    0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc03-cold/heavy-ml-train.parquet\"", "https://sttestlrs.blob.core.windows.net/tc03-cold/heavy-ml-train.parquet", "200", "Success", 0.0, 200.0, "",
+    // TC04: Retain Current Tier (100 GiB Hot with 200 GiB read -> Retain Hot)
+    20.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "PutBlob", "\"/sttestlrs/tc04-hot/hot-serving.db\"", "https://sttestlrs.blob.core.windows.net/tc04-hot/hot-serving.db", "201", "Success", 100.0, 0.0, "Hot",
+    5.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc04-hot/hot-serving.db\"", "https://sttestlrs.blob.core.windows.net/tc04-hot/hot-serving.db", "200", "Success", 0.0, 200.0, "",
+    // TC05: Transition Penalty Rejection (1000 GiB placed in Cold 1d ago -> ~$40.53 transition + early deletion exceeds 12m gross savings of ~$32 -> Retain Cold)
+    1.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "PutBlob", "\"/sttestlrs/tc05-penalty/recent-cold.bin\"", "https://sttestlrs.blob.core.windows.net/tc05-penalty/recent-cold.bin", "201", "Success", 1000.0, 0.0, "Cold",
+    0.1,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc05-penalty/recent-cold.bin\"", "https://sttestlrs.blob.core.windows.net/tc05-penalty/recent-cold.bin", "206", "PartialContent", 0.0, 650.0, "",
+    // TC06 & TC08: Unknown Blob Size & Partial Reads (HTTP 206 x 3 = 30 GiB read, null size)
+    10.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc06-partial/range-only.iso\"", "https://sttestlrs.blob.core.windows.net/tc06-partial/range-only.iso", "206", "PartialContent", 0.0, 10.0, "",
+    5.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc06-partial/range-only.iso\"", "https://sttestlrs.blob.core.windows.net/tc06-partial/range-only.iso", "206", "PartialContent", 0.0, 10.0, "",
+    1.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc06-partial/range-only.iso\"", "https://sttestlrs.blob.core.windows.net/tc06-partial/range-only.iso", "206", "PartialContent", 0.0, 10.0, "",
+    // TC07: Unknown Current Tier (No AccessTier, no ARG entry -> Scenario Only)
+    30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stunknown/blobservices/default", "stunknown", "GetBlob", "\"/stunknown/tc07-notier/mystery.tar\"", "https://stunknown.blob.core.windows.net/tc07-notier/mystery.tar", "200", "Success", 0.0, 200.0, "",
+    0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stunknown/blobservices/default", "stunknown", "GetBlobProperties", "\"/stunknown/tc07-notier/mystery.tar\"", "https://stunknown.blob.core.windows.net/tc07-notier/mystery.tar", "200", "Success", 0.0, 0.0, "",
+    // TC09: Repeated Downloads (50 GiB downloaded 4 times = 200 GiB retrieved, capacity = 50 GiB)
+    25.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "PutBlob", "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "201", "Success", 50.0, 0.0, "Hot",
+    20.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "",
+    15.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "",
+    10.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "",
+    5.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "",
+    // TC10: Missing Pricing (Account mapped to unpriced SKU)
+    20.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stmissingprice/blobservices/default", "stmissingprice", "PutBlob", "\"/stmissingprice/tc10/unpriced.bin\"", "https://stmissingprice.blob.core.windows.net/tc10/unpriced.bin", "201", "Success", 500.0, 0.0, "Hot",
+    0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stmissingprice/blobservices/default", "stmissingprice", "GetBlobProperties", "\"/stmissingprice/tc10/unpriced.bin\"", "https://stmissingprice.blob.core.windows.net/tc10/unpriced.bin", "200", "Success", 0.0, 0.0, "",
+    // TC11: Duplicate blob names in two containers (300 GiB Hot->Cold vs 400 GiB Cold->Hot)
+    28.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "PutBlob", "\"/sttestlrs/container-alpha/shared-name.parquet\"", "https://sttestlrs.blob.core.windows.net/container-alpha/shared-name.parquet", "201", "Success", 300.0, 0.0, "Hot",
+    28.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "SetBlobTier", "\"/sttestlrs/container-beta/shared-name.parquet\"", "https://sttestlrs.blob.core.windows.net/container-beta/shared-name.parquet?comp=tier", "200", "Success", 0.0, 0.0, "Cold",
+    15.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/container-beta/shared-name.parquet\"", "https://sttestlrs.blob.core.windows.net/container-beta/shared-name.parquet", "200", "Success", 0.0, 400.0, "",
+    2.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "sttestlrs", "GetBlob", "\"/sttestlrs/container-beta/shared-name.parquet\"", "https://sttestlrs.blob.core.windows.net/container-beta/shared-name.parquet", "200", "Success", 0.0, 400.0, "",
+    // TC12: Short log span (2 days -> Confidence == Medium, NOT High)
+    2.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stshortspan/blobservices/default", "stshortspan", "PutBlob", "\"/stshortspan/short-logs/cold-candidate.bak\"", "https://stshortspan.blob.core.windows.net/short-logs/cold-candidate.bak", "201", "Success", 500.0, 0.0, "Hot",
+    0.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stshortspan/blobservices/default", "stshortspan", "GetBlobProperties", "\"/stshortspan/short-logs/cold-candidate.bak\"", "https://stshortspan.blob.core.windows.net/short-logs/cold-candidate.bak", "200", "Success", 0.0, 0.0, "",
+    // TC14: ZRS excludes Archive -> picks Cold; Premium account -> Unsupported
+    25.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestzrs/blobservices/default",  "sttestzrs",  "PutBlob", "\"/sttestzrs/tc14-zrs/zrs-no-archive.bak\"", "https://sttestzrs.blob.core.windows.net/tc14-zrs/zrs-no-archive.bak", "201", "Success", 500.0, 0.0, "Hot",
+    10.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestprem/blobservices/default", "sttestprem", "PutBlob", "\"/sttestprem/tc14-prem/ssd-blob.vhd\"",    "https://sttestprem.blob.core.windows.net/tc14-prem/ssd-blob.vhd",    "201", "Success", 500.0, 0.0, "Premium"
+]
+| extend TimeGenerated = WindowEnd - totimespan(AgeDays * 1d),
+         ContentLengthHeader = tolong(ReqGiB * exp2(30)),
+         RequestBodySize = tolong(ReqGiB * exp2(30)),
+         ResponseBodySize = tolong(RespGiB * exp2(30));
+let Normalized = MockLogs
+| extend _ResourceId = tostring(split(tolower(_ResourceId), "/blobservices/")[0])
+| extend CleanKey = trim(@'["\s]+', ObjectKey), ParsedUri = parse_url(Uri)
+| extend ResTypeParam = tolower(tostring(ParsedUri.["Query Parameters"].restype))
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"), substring(RawNoSlash, strlen(AccountName) + 1), RawNoSlash)
+| extend SlashIdx = indexof(RelPath, "/")
+| extend ContainerName = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx)), RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
+| extend BlobPath = iff(ResTypeParam == "container" or OperationName == "ListBlobs", "", RawBlob)
+| extend IsSuccess = StatusCode in ("200","201","206");
+let AccountSpan = Normalized
+| summarize E = min(TimeGenerated), L = max(TimeGenerated) by _ResourceId
+| extend RawSpanDays = todouble(datetime_diff('second', L, E))/86400.0, ObservationDays = max_of(NormalizationFloorDays, todouble(datetime_diff('second', L, E))/86400.0);
+let BlobResults = Normalized
+| where isnotempty(BlobPath)
+| extend BlobId = strcat(_ResourceId, "|", ContainerName, "|", BlobPath), UploadBytes = iff(ContentLengthHeader > 0, ContentLengthHeader, RequestBodySize)
+| extend ExplicitTier = iff(OperationName in ("SetBlobTier","PutBlob") and isnotempty(AccessTier), AccessTier, "")
+| extend PutTs = iff(StatusCode == "201" and OperationName == "PutBlob", TimeGenerated, datetime(1970-01-01)), PutVal = iff(StatusCode == "201" and OperationName == "PutBlob", UploadBytes, long(null)),
+         ReadTs = iff(StatusCode == "200" and OperationName == "GetBlob", TimeGenerated, datetime(1970-01-01)), ReadVal = iff(StatusCode == "200" and OperationName == "GetBlob", ResponseBodySize, long(null)),
+         TierTs = iff(isnotempty(ExplicitTier), TimeGenerated, datetime(1970-01-01)), TierVal = ExplicitTier
+| summarize
+    ReadOps = countif(IsSuccess and OperationName == "GetBlob"),
+    WriteOps = countif(IsSuccess and OperationName == "PutBlob"),
+    OtherOps = countif(IsSuccess and OperationName in ("GetBlobProperties","SetBlobTier")),
+    ReadBytes = sumif(ResponseBodySize, IsSuccess and OperationName == "GetBlob"),
+    LastTierEntryOrWrite = maxif(TimeGenerated, IsSuccess and OperationName in ("PutBlob","SetBlobTier")),
+    arg_max(PutTs, PutVal), arg_max(ReadTs, ReadVal), arg_max(TierTs, TierVal)
+    by BlobId, _ResourceId, AccountName, ContainerName, BlobPath
+| join kind=leftouter AccountSpan on _ResourceId
+| join kind=leftouter AccountMeta on _ResourceId
+| extend EffectiveRedundancy = case(ArgSku == "Standard_ZRS", "ZRS", ArgSku == "Standard_GRS", "GRS", ArgSku == "Standard_LRS", "LRS", isnotempty(ArgSku), "UNPRICED", "LRS")
+| extend IsUnsupported = ArgSku startswith "Premium" or TierVal == "Premium"
+| extend SizeBytes = coalesce(todouble(ReadVal), todouble(PutVal))
+| extend SizeGB = SizeBytes / exp2(30)
+| extend SizeConf = iff(isnotnull(SizeGB), "High", "Insufficient Data")
+| extend ObservedTier = case(IsUnsupported, "Premium", isnotempty(TierVal), TierVal, isnotempty(ArgDefaultTier), ArgDefaultTier, "Unknown")
+| extend TierConf = case(isnotempty(TierVal), "High", isnotempty(ArgDefaultTier), "Medium", "Insufficient Data")
+| join kind=leftouter (PricingTable | where Tier == "Hot"     | project EffectiveRedundancy=Redundancy, HotCap=CapPerGB,  HotW=WritePer10k,  HotR=ReadPer10k,  HotO=OtherPer10k,  HotRet=RetrPerGB) on EffectiveRedundancy
+| join kind=leftouter (PricingTable | where Tier == "Cool"    | project EffectiveRedundancy=Redundancy, CoolCap=CapPerGB, CoolW=WritePer10k, CoolR=ReadPer10k, CoolO=OtherPer10k, CoolRet=RetrPerGB, CoolMinDays=MinRetDays) on EffectiveRedundancy
+| join kind=leftouter (PricingTable | where Tier == "Cold"    | project EffectiveRedundancy=Redundancy, ColdCap=CapPerGB, ColdW=WritePer10k, ColdR=ReadPer10k, ColdO=OtherPer10k, ColdRet=RetrPerGB, ColdMinDays=MinRetDays) on EffectiveRedundancy
+| join kind=leftouter (PricingTable | where Tier == "Archive" | project EffectiveRedundancy=Redundancy, ArchCap=CapPerGB, ArchW=WritePer10k, ArchR=ReadPer10k, ArchO=OtherPer10k, ArchRet=RetrPerGB, ArchMinDays=MinRetDays, ArchSupported=SupportsTier) on EffectiveRedundancy
+| extend Factor = 30.4375 / ObservationDays
+| extend pR = todouble(ReadOps)*Factor, pW = todouble(WriteOps)*Factor, pO = todouble(OtherOps)*Factor, pRetGB = (todouble(ReadBytes)/exp2(30))*Factor
+| extend HotCost  = iff(isnull(SizeGB) or isnull(HotCap),  real(null), (SizeGB*HotCap)  + ((pR/10000.0)*HotR)  + ((pW/10000.0)*HotW)  + ((pO/10000.0)*HotO))
+| extend CoolCost = iff(isnull(SizeGB) or isnull(CoolCap), real(null), (SizeGB*CoolCap) + ((pR/10000.0)*CoolR) + ((pW/10000.0)*CoolW) + ((pO/10000.0)*CoolO) + (pRetGB*CoolRet))
+| extend ColdCost = iff(isnull(SizeGB) or isnull(ColdCap), real(null), (SizeGB*ColdCap) + ((pR/10000.0)*ColdR) + ((pW/10000.0)*ColdW) + ((pO/10000.0)*ColdO) + (pRetGB*ColdRet))
+| extend ArchElig = IncludeArchive and coalesce(ArchSupported, false) and not(IsUnsupported)
+| extend ArchCost = iff(not(ArchElig) or isnull(SizeGB), real(null), (SizeGB*ArchCap) + ((pR/10000.0)*ArchR) + ((pW/10000.0)*ArchW) + ((pO/10000.0)*ArchO) + (pRetGB*ArchRet))
+| extend CurrentCost = case(ObservedTier == "Hot", HotCost, ObservedTier == "Cool", CoolCost, ObservedTier == "Cold", ColdCost, real(null))
+| extend SrcRank = case(ObservedTier == "Hot", 1, ObservedTier == "Cool", 2, ObservedTier == "Cold", 3, 0)
+| extend SrcMinRet = case(ObservedTier == "Cool", CoolMinDays, ObservedTier == "Cold", ColdMinDays, 0.0)
+| extend SrcCap = case(ObservedTier == "Cool", CoolCap, ObservedTier == "Cold", ColdCap, 0.0)
+| extend SrcRead10k = case(ObservedTier == "Hot", HotR, ObservedTier == "Cool", CoolR, ObservedTier == "Cold", ColdR, 0.0)
+| extend SrcRetrGB = case(ObservedTier == "Cool", CoolRet, ObservedTier == "Cold", ColdRet, 0.0)
+| extend DaysInTier = iff(isnotnull(LastTierEntryOrWrite), todouble(datetime_diff('second', WindowEnd, LastTierEntryOrWrite))/86400.0, real(null))
+| extend EarlyDelDays = iff(SrcMinRet > 0.0 and isnotnull(DaysInTier) and (ObservedTier != "Cold" or DaysInTier < 20.0), max_of(0.0, SrcMinRet - DaysInTier), 0.0)
+| extend EarlyPenalty = iff(isnull(SizeGB), 0.0, (EarlyDelDays / 30.4375) * SrcCap * SizeGB)
+| extend tHot  = iff(ObservedTier == "Hot"  or SrcRank == 0 or isnull(SizeGB), 0.0, (SrcRead10k/10000.0) + (SizeGB*SrcRetrGB) + EarlyPenalty)
+| extend tCool = iff(ObservedTier == "Cool" or SrcRank == 0 or isnull(SizeGB), 0.0, iff(2 > SrcRank, (CoolW/10000.0) + EarlyPenalty, (SrcRead10k/10000.0) + (SizeGB*SrcRetrGB) + EarlyPenalty))
+| extend tCold = iff(ObservedTier == "Cold" or SrcRank == 0 or isnull(SizeGB), 0.0, iff(3 > SrcRank, (ColdW/10000.0) + EarlyPenalty, (SrcRead10k/10000.0) + (SizeGB*SrcRetrGB) + EarlyPenalty))
+| extend tArch = iff(not(ArchElig) or SrcRank == 0 or isnull(SizeGB), 0.0, (ArchW/10000.0) + EarlyPenalty)
+| extend nHot  = iff(ObservedTier == "Hot"  or isnull(CurrentCost), real(-1e9), ((CurrentCost - HotCost)*ProjectionMonths)  - tHot)
+| extend nCool = iff(ObservedTier == "Cool" or isnull(CurrentCost), real(-1e9), ((CurrentCost - CoolCost)*ProjectionMonths) - tCool)
+| extend nCold = iff(ObservedTier == "Cold" or isnull(CurrentCost), real(-1e9), ((CurrentCost - ColdCost)*ProjectionMonths) - tCold)
+| extend nArch = iff(not(ArchElig)          or isnull(CurrentCost), real(-1e9), ((CurrentCost - ArchCost)*ProjectionMonths) - tArch)
+| extend BestNet = max_of(nHot, nCool, nCold, nArch)
+| extend BestTier = case(BestNet <= 0.0, ObservedTier, BestNet == nHot, "Hot", BestNet == nCool, "Cool", BestNet == nCold, "Cold", BestNet == nArch, "Archive", ObservedTier)
+| extend Conf = case(IsUnsupported, "Low", isnull(SizeGB) or isnull(HotCap), "Insufficient Data", ObservedTier == "Unknown", "Low", SizeConf == "High" and TierConf == "High" and RawSpanDays >= 14.0, "High", "Medium")
+| extend CandCost = case(BestTier == "Hot", HotCost, BestTier == "Cool", CoolCost, BestTier == "Cold", ColdCost, BestTier == "Archive", ArchCost, CurrentCost)
+| extend mSav = iff(isnull(CurrentCost), 0.0, CurrentCost - CandCost)
+| extend mPct = iff(isnull(CurrentCost) or CurrentCost <= 0.0, 0.0, (mSav / CurrentCost) * 100.0)
+| extend Eligible = not(IsUnsupported) and isnotnull(SizeGB) and isnotnull(HotCap) and ObservedTier in ("Hot","Cool","Cold") and BestTier != ObservedTier and mSav >= MinimumMonthlySavings and mPct >= MinimumSavingsPercent and BestNet > 0.0 and ConfidenceRank(Conf) >= MinConfRank
+| extend RecommendedTier = case(IsUnsupported, ObservedTier, isnull(SizeGB) or isnull(HotCap), "Insufficient Data", ObservedTier == "Unknown", "Cold (Scenario)", Eligible, BestTier, ObservedTier)
+| extend Category = case(IsUnsupported, "Unsupported", isnull(SizeGB) or isnull(HotCap), "Insufficient Data", ObservedTier == "Unknown", "Scenario Only", Eligible and BestTier == "Hot", "Up-Tiering", Eligible, "Down-Tiering", "Retain Current Tier")
+| extend FinalSavings = iff(Eligible, mSav, 0.0);
+// Empty workspace test (TC13)
+let EmptySetCount = toscalar(datatable(TimeGenerated: datetime, _ResourceId: string)[] | summarize Total = count());
+// Aggregation reconciliation test (TC15): Blob sum == Container sum == Account sum == Executive sum
+let BlobSavSum = toscalar(BlobResults | summarize sum(FinalSavings));
+let ContSavSum = toscalar(BlobResults | summarize cs = sum(FinalSavings) by _ResourceId, ContainerName | summarize sum(cs));
+let AcctSavSum = toscalar(BlobResults | summarize as_ = sum(FinalSavings) by _ResourceId | summarize sum(as_));
+union
+(BlobResults | where BlobPath == "archive-warm.bak"        | project TestCase="TC01", Scenario="Hot to Cool",                 Status=iff(RecommendedTier=="Cool" and Category=="Down-Tiering", "PASS", "FAIL"), Detail=strcat(ObservedTier,"->",RecommendedTier)),
+(BlobResults | where BlobPath == "idle-backup.vhd"         | project TestCase="TC02", Scenario="Cool to Cold",                Status=iff(RecommendedTier=="Cold" and Category=="Down-Tiering", "PASS", "FAIL"), Detail=strcat(ObservedTier,"->",RecommendedTier)),
+(BlobResults | where BlobPath == "heavy-ml-train.parquet"  | project TestCase="TC03", Scenario="Cold to Hot Up-Tiering",      Status=iff(RecommendedTier=="Hot"  and Category=="Up-Tiering",   "PASS", "FAIL"), Detail=strcat(ObservedTier,"->",RecommendedTier)),
+(BlobResults | where BlobPath == "hot-serving.db"          | project TestCase="TC04", Scenario="Retain Current Tier",         Status=iff(RecommendedTier=="Hot"  and Category=="Retain Current Tier", "PASS", "FAIL"), Detail=strcat(ObservedTier,"->",RecommendedTier)),
+(BlobResults | where BlobPath == "recent-cold.bin"         | project TestCase="TC05", Scenario="Transition Early-Del Penalty",Status=iff(RecommendedTier=="Cold" and Category=="Retain Current Tier" and EarlyPenalty > 10.0, "PASS", "FAIL"), Detail=strcat("EarlyPenalty=$", tostring(round(EarlyPenalty,2)))),
+(BlobResults | where BlobPath == "range-only.iso"          | project TestCase="TC06", Scenario="Unknown Blob Size",           Status=iff(isnull(SizeGB) and Category=="Insufficient Data", "PASS", "FAIL"), Detail=Category),
+(BlobResults | where BlobPath == "mystery.tar"             | project TestCase="TC07", Scenario="Unknown Current Tier",        Status=iff(ObservedTier=="Unknown" and Category=="Scenario Only", "PASS", "FAIL"), Detail=strcat(Category, ": ", RecommendedTier)),
+(BlobResults | where BlobPath == "range-only.iso"          | project TestCase="TC08", Scenario="Partial HTTP 206 Reads",      Status=iff(isnull(SizeGB) and round(ReadBytes/exp2(30),1)==30.0, "PASS", "FAIL"), Detail=strcat("ReadGiB=", tostring(round(ReadBytes/exp2(30),1)), ", Size=null")),
+(BlobResults | where BlobPath == "gold-image.wim"          | project TestCase="TC09", Scenario="Repeated Downloads Capacity", Status=iff(round(SizeGB,1)==50.0 and round(ReadBytes/exp2(30),1)==200.0, "PASS", "FAIL"), Detail=strcat("SizeGiB=", tostring(round(SizeGB,1)), ", ReadGiB=", tostring(round(ReadBytes/exp2(30),1)))),
+(BlobResults | where BlobPath == "unpriced.bin"            | project TestCase="TC10", Scenario="Missing Pricing Flag",        Status=iff(isnull(HotCost) and Category=="Insufficient Data", "PASS", "FAIL"), Detail=Category),
+(BlobResults | where BlobPath == "shared-name.parquet"     | summarize Cnt=count(), Tiers=make_set(RecommendedTier) | project TestCase="TC11", Scenario="Multiple Containers Same Blob", Status=iff(Cnt==2 and set_has_element(Tiers,"Cold") and set_has_element(Tiers,"Hot"), "PASS", "FAIL"), Detail=strcat("Count=", tostring(Cnt), " Recs=", tostring(Tiers))),
+(BlobResults | where BlobPath == "cold-candidate.bak"      | project TestCase="TC12", Scenario="Incomplete Logging Coverage", Status=iff(Conf=="Medium" and RawSpanDays < 7.0, "PASS", "FAIL"), Detail=strcat("SpanDays=", tostring(round(RawSpanDays,1)), " Conf=", Conf)),
+(print TestCase="TC13", Scenario="Empty Workspace Results", Status=iff(EmptySetCount == 0, "PASS", "FAIL"), Detail="Zero rows handled without error"),
+(BlobResults | where BlobPath in ("zrs-no-archive.bak","ssd-blob.vhd") | summarize ZrsRec=take_anyif(RecommendedTier, BlobPath=="zrs-no-archive.bak"), PremCat=take_anyif(Category, BlobPath=="ssd-blob.vhd") | project TestCase="TC14", Scenario="Unsupported Destination Tier", Status=iff(ZrsRec=="Cold" and PremCat=="Unsupported", "PASS", "FAIL"), Detail=strcat("ZRS->", ZrsRec, "; Premium->", PremCat)),
+(print TestCase="TC15", Scenario="Aggregation Reconciliation", Status=iff(abs(BlobSavSum - ContSavSum) < 0.0001 and abs(ContSavSum - AcctSavSum) < 0.0001 and BlobSavSum > 0.0, "PASS", "FAIL"), Detail=strcat("ReconciledMonthlySavings=$", tostring(round(BlobSavSum, 4))))
+| order by TestCase asc

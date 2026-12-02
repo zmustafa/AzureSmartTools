@@ -1,0 +1,40 @@
+// ============================================================================
+// CostCalculationTests.kql
+// Purpose:  Unit tests verifying capacity, read/write/list/other transactions,
+//           retrieval billing, break-even math, and transition/early-deletion
+//           cost formulas using deterministic KQL assertions.
+// Expected: Every test row outputs Status == "PASS".
+// ============================================================================
+let GiB = 1073741824.0;
+// 1. Recurring Monthly Cost Unit Tests (East US 2 LRS GPv2 rates)
+let HotCap = 0.0208; let HotW = 0.055; let HotR = 0.0044; let HotO = 0.0044; let HotRet = 0.0;
+let CoolCap = 0.0152; let CoolW = 0.10; let CoolR = 0.01; let CoolO = 0.0044; let CoolRet = 0.01;
+let ColdCap = 0.0036; let ColdW = 0.18; let ColdR = 0.10; let ColdO = 0.0044; let ColdRet = 0.03;
+// Sample workload: 1,000 GiB, 20,000 reads/mo, 10,000 writes/mo, 5,000 other/mo, 200 GiB retrieved/mo
+let SizeGB = 1000.0; let pR = 20000.0; let pW = 10000.0; let pO = 5000.0; let pRetGB = 200.0;
+let CalcHot  = (SizeGB * HotCap)  + ((pR/10000.0)*HotR)  + ((pW/10000.0)*HotW)  + ((pO/10000.0)*HotO)  + (pRetGB * HotRet);
+let CalcCool = (SizeGB * CoolCap) + ((pR/10000.0)*CoolR) + ((pW/10000.0)*CoolW) + ((pO/10000.0)*CoolO) + (pRetGB * CoolRet);
+let CalcCold = (SizeGB * ColdCap) + ((pR/10000.0)*ColdR) + ((pW/10000.0)*ColdW) + ((pO/10000.0)*ColdO) + (pRetGB * ColdRet);
+// Expected exact values:
+// Hot  = 20.80 + 0.0088 + 0.055 + 0.0022 + 0     = 20.8660
+// Cool = 15.20 + 0.0200 + 0.100 + 0.0022 + 2.00  = 17.3222
+// Cold = 3.60  + 0.2000 + 0.180 + 0.0022 + 6.00  = 9.9822
+// 2. Transition & Early Deletion Unit Tests
+// Down-tier Hot -> Cold: 1 write op at Cold rate = 0.18 / 10000 = 0.000018, 0 retrieval, 0 early deletion
+let TransHotToCold = (ColdW / 10000.0);
+// Up-tier Cold -> Hot after 30 days in Cold (60 days remaining of 90d retention) on 500 GiB:
+// Read tx = 0.10 / 10000 = 0.00001; Retrieval = 500 * 0.03 = 15.00; EarlyDel = (60 / 30.4375) * 0.0036 * 500 = 3.548255
+let TransColdToHotWithEarlyDel = (ColdR / 10000.0) + (500.0 * ColdRet) + ((60.0 / 30.4375) * ColdCap * 500.0);
+// 3. Break-Even Retrieval Formula Test (100 GiB, 0 tx delta):
+// Hot vs Cold BreakEven = (100*0.0208 - 100*0.0036) / (0.03 - 0.0) = 1.72 / 0.03 = 57.333333 GiB/mo
+let BreakEvenHotCold100GB = ((100.0 * HotCap) - (100.0 * ColdCap)) / (ColdRet - HotRet);
+union
+(print TestId = "COST-01", Description = "Hot recurring monthly cost calculation", Actual = round(CalcHot, 4), Expected = 20.8660),
+(print TestId = "COST-02", Description = "Cool recurring monthly cost calculation", Actual = round(CalcCool, 4), Expected = 17.3222),
+(print TestId = "COST-03", Description = "Cold recurring monthly cost calculation", Actual = round(CalcCold, 4), Expected = 9.9822),
+(print TestId = "COST-04", Description = "Down-tier Hot->Cold one-time write transition cost", Actual = round(TransHotToCold, 6), Expected = 0.000018),
+(print TestId = "COST-05", Description = "Up-tier Cold->Hot retrieval + 60d prorated early deletion cost", Actual = round(TransColdToHotWithEarlyDel, 4), Expected = 18.5483),
+(print TestId = "COST-06", Description = "Break-even monthly retrieval GiB (Hot vs Cold, 100 GiB)", Actual = round(BreakEvenHotCold100GB, 4), Expected = 57.3333)
+| extend Delta = round(abs(Actual - Expected), 6)
+| extend Status = iff(Delta <= 0.0002, "PASS", "FAIL")
+| order by TestId asc

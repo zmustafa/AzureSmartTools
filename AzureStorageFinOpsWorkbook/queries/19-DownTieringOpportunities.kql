@@ -1,0 +1,138 @@
+// ============================================================================
+// Query 19: Down-Tiering Opportunities (Warmer -> Colder Tier Optimization)
+// Purpose:  Identifies blobs in Hot or Cool where low retrieval activity makes
+//           moving to Cool, Cold (or optional Archive on LRS/GRS) economical
+//           after accounting for write transition and early deletion charges.
+// ============================================================================
+let WindowEnd = now();
+let RequestedDays = 30.0;
+let WindowStart = WindowEnd - totimespan(RequestedDays * 1d);
+let NormalizationFloorDays = 1.0;
+let SelectedRedundancy = "LRS";
+let ProjectionMonths = 12.0;
+let MinimumMonthlySavings = 1.0;
+let MinimumSavingsPercent = 10.0;
+let MinimumConfidence = "Medium";
+let MaximumResults = 1000;
+let IncludeArchive = false;
+let AccountMetadataJson = '[]';
+let ConfidenceRank = (c: string) { case(c == "High", 3, c == "Medium", 2, c == "Low", 1, 0) };
+let MinConfRank = ConfidenceRank(MinimumConfidence);
+let AccountMeta = print Raw = dynamic(null)
+    | extend Parsed = parse_json(AccountMetadataJson)
+    | mv-expand Item = iff(array_length(Parsed) == 0, dynamic([{"id":"","defaultTier":"","sku":"","kind":""}]), Parsed)
+    | project _ResourceId = tolower(tostring(Item.id)), ArgDefaultTier = tostring(Item.defaultTier), ArgSku = tostring(Item.sku), ArgKind = tostring(Item.kind)
+    | where isnotempty(_ResourceId);
+let PricingTable = datatable(Redundancy: string, Tier: string, CapPerGB: real, WritePer10k: real, ReadPer10k: real, OtherPer10k: real, RetrPerGB: real, MinRetDays: real, SupportsTier: bool)
+[
+    "LRS","Hot",    0.0208, 0.055,  0.0044, 0.0044, 0.00, 0.0,   true,
+    "LRS","Cool",   0.0152, 0.10,   0.01,   0.0044, 0.01, 30.0,  true,
+    "LRS","Cold",   0.0036, 0.18,   0.10,   0.0044, 0.03, 90.0,  true,
+    "LRS","Archive",0.00099,0.11,   5.50,   0.0044, 0.02, 180.0, true,
+    "ZRS","Hot",    0.0260, 0.0688, 0.0055, 0.0055, 0.00, 0.0,   true,
+    "ZRS","Cool",   0.0190, 0.125,  0.0125, 0.0055, 0.01, 30.0,  true,
+    "ZRS","Cold",   0.0045, 0.225,  0.125,  0.0055, 0.03, 90.0,  true,
+    "ZRS","Archive",0.0,    0.0,    0.0,    0.0,    0.0,  180.0, false,
+    "GRS","Hot",    0.0458, 0.11,   0.0044, 0.0044, 0.00, 0.0,   true,
+    "GRS","Cool",   0.0254, 0.20,   0.01,   0.0044, 0.01, 30.0,  true,
+    "GRS","Cold",   0.0081, 0.36,   0.10,   0.0044, 0.03, 90.0,  true,
+    "GRS","Archive",0.00299,0.21,   5.50,   0.0044, 0.02, 180.0, true
+];
+let EmptyLogs = datatable(TimeGenerated: datetime, _ResourceId: string, AccountName: string, OperationName: string, ObjectKey: string, Uri: string, StatusCode: string, StatusText: string, AccessTier: string, ContentLengthHeader: long, RequestBodySize: long, ResponseBodySize: long)[];
+let RawEvents = union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated, _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]), AccountName = tostring(AccountName), OperationName = tostring(OperationName), ObjectKey = tostring(ObjectKey), Uri = tostring(Uri), StatusCode = tostring(StatusCode), StatusText = tostring(StatusText), AccessTier = tostring(column_ifexists("AccessTier", "")), DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", "")), ContentLengthHeader = tolong(column_ifexists("ContentLengthHeader", long(0))), RequestBodySize = tolong(RequestBodySize), ResponseBodySize = tolong(ResponseBodySize)
+)
+| extend DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", ""));
+let AccountSpan = RawEvents | summarize E = min(TimeGenerated), L = max(TimeGenerated) by _ResourceId | extend RawSpanDays = todouble(datetime_diff('second', L, E))/86400.0, ObservationDays = max_of(NormalizationFloorDays, todouble(datetime_diff('second', L, E))/86400.0);
+let Scoped = RawEvents
+| extend AccountName = iff(isnotempty(AccountName), AccountName, tostring(split(_ResourceId, "/")[8])), CleanKey = trim(@'["\s]+', ObjectKey), ParsedUri = parse_url(Uri)
+| extend ResTypeParam = tolower(tostring(ParsedUri.["Query Parameters"].restype))
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(isnotempty(RawNoSlash) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"), substring(RawNoSlash, strlen(AccountName) + 1), iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", tostring(ParsedUri.Path)))))
+| extend SlashIdx = indexof(RelPath, "/")
+| extend RawContainer = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx)), RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
+| where isnotempty(RawContainer) and isnotempty(RawBlob) and not(ResTypeParam in ("container", "filesystem"))
+| extend ContainerName = url_decode(RawContainer), BlobPath = url_decode(RawBlob), BlobId = strcat(_ResourceId, "|", url_decode(RawContainer), "|", url_decode(RawBlob))
+| extend IsSuccess = StatusCode in ("200","201","202","204","206","304") or StatusText in~ ("Success","PartialContent")
+| extend UploadBytes = iff(ContentLengthHeader > 0, ContentLengthHeader, coalesce(RequestBodySize, long(0)))
+| extend ExplicitBlobTier = iff(IsSuccess and OperationName in ("SetBlobTier","PutBlob","PutBlockList","CopyBlob","FlushFile") and isnotempty(AccessTier), AccessTier, DestinationAccessTier)
+| extend PutBlobTs = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, TimeGenerated, datetime(1970-01-01)), PutBlobVal = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, UploadBytes, long(null)),
+         FullReadTs = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob","ReadFile") and ResponseBodySize > 0, TimeGenerated, datetime(1970-01-01)), FullReadVal = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob","ReadFile") and ResponseBodySize > 0, ResponseBodySize, long(null)),
+         LogTierTs = iff(IsSuccess and isnotempty(AccessTier), TimeGenerated, datetime(1970-01-01)), LogTierVal = iff(IsSuccess and isnotempty(AccessTier), AccessTier, ""),
+         DestTierTs = iff(IsSuccess and isnotempty(ExplicitBlobTier), TimeGenerated, datetime(1970-01-01)), DestTierVal = iff(IsSuccess and isnotempty(ExplicitBlobTier), ExplicitBlobTier, "");
+let Agg = Scoped
+| summarize
+    ReadOps = countif(IsSuccess and OperationName in ("GetBlob","QueryBlobContents","ReadFile","GetFileProperties","GetPathStatus","GetPathAccessControl")),
+    WriteOps = countif(IsSuccess and OperationName in ("PutBlob","PutBlock","PutBlockList","CopyBlob","CreatePathFile","AppendFile","FlushFile","SetFileProperties")),
+    OtherOps = countif(IsSuccess and OperationName in ("GetBlobProperties","GetBlobMetadata","GetBlobTags","SetBlobProperties","SetBlobMetadata","SetBlobTier")),
+    ReadBytes = sumif(coalesce(ResponseBodySize, long(0)), IsSuccess and OperationName in ("GetBlob","QueryBlobContents","ReadFile")),
+    LastDeleteTime = maxif(TimeGenerated, IsSuccess and OperationName in ("DeleteBlob","DeleteFile")),
+    LastTierEntryOrWriteTime = maxif(TimeGenerated, IsSuccess and OperationName in ("PutBlob","PutBlockList","CopyBlob","FlushFile","SetBlobTier")),
+    LastPutBlobTime = maxif(TimeGenerated, StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0), arg_max(PutBlobTs, PutBlobVal),
+    LastFullReadTime = maxif(TimeGenerated, StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob","ReadFile") and ResponseBodySize > 0), arg_max(FullReadTs, FullReadVal),
+    LastBlockCommitTime = maxif(TimeGenerated, StatusCode in ("200","201") and OperationName in ("PutBlockList","FlushFile")),
+    BlockCommitCount = countif(StatusCode in ("200","201") and OperationName in ("PutBlockList","FlushFile")),
+    LastSetBlobTierTime = maxif(TimeGenerated, IsSuccess and OperationName == "SetBlobTier"),
+    arg_max(LogTierTs, LogTierVal), arg_max(DestTierTs, DestTierVal)
+    by BlobId, _ResourceId, AccountName, ContainerName, BlobPath;
+let BlockSums = Scoped | where StatusCode in ("200","201","202") and OperationName in ("PutBlock","AppendFile") | join kind=inner (Agg | where isnotnull(LastBlockCommitTime) | project BlobId, LastBlockCommitTime) on BlobId | where TimeGenerated <= LastBlockCommitTime | summarize BlockSessionBytes = sum(UploadBytes) by BlobId;
+Agg
+| join kind=leftouter BlockSums on BlobId | join kind=leftouter AccountSpan on _ResourceId | join kind=leftouter AccountMeta on _ResourceId
+| where not(isnotnull(LastDeleteTime) and (isnull(LastTierEntryOrWriteTime) or LastDeleteTime > LastTierEntryOrWriteTime))
+| extend EffectiveRedundancy = case(ArgSku has "ZRS", "ZRS", ArgSku has "GRS", "GRS", ArgSku has "LRS", "LRS", SelectedRedundancy)
+| extend SizeBytes = coalesce(todouble(FullReadVal), todouble(PutBlobVal), iff(BlockCommitCount == 1, todouble(BlockSessionBytes), real(null)))
+| where isnotnull(SizeBytes) and SizeBytes > 0
+| extend SizeConf = iff(isnotnull(FullReadVal) or isnotnull(PutBlobVal), "High", "Medium")
+| extend HasUnresolvedSetBlobTier = isnotnull(LastSetBlobTierTime) and isempty(DestTierVal) and (isnull(LastTierEntryOrWriteTime) or LastSetBlobTierTime >= LastTierEntryOrWriteTime)
+| extend ObservedTier = case(DestTierVal in~ ("Hot","Cool"), strcat(toupper(substring(DestTierVal,0,1)), tolower(substring(DestTierVal,1))), HasUnresolvedSetBlobTier, "Unknown", LogTierVal in~ ("Hot","Cool"), strcat(toupper(substring(LogTierVal,0,1)), tolower(substring(LogTierVal,1))), ArgDefaultTier in~ ("Hot","Cool"), strcat(toupper(substring(ArgDefaultTier,0,1)), tolower(substring(ArgDefaultTier,1))), "Other")
+| where ObservedTier in ("Hot", "Cool")
+| extend TierConf = iff(isnotempty(DestTierVal) or (isnotempty(ArgDefaultTier) and LogTierVal =~ ArgDefaultTier), "High", "Medium")
+| join kind=leftouter (PricingTable | where Tier == "Hot"     | project EffectiveRedundancy=Redundancy, HotCap=CapPerGB,  HotW=WritePer10k,  HotR=ReadPer10k,  HotO=OtherPer10k) on EffectiveRedundancy
+| join kind=leftouter (PricingTable | where Tier == "Cool"    | project EffectiveRedundancy=Redundancy, CoolCap=CapPerGB, CoolW=WritePer10k, CoolR=ReadPer10k, CoolO=OtherPer10k, CoolRet=RetrPerGB, CoolMinDays=MinRetDays) on EffectiveRedundancy
+| join kind=leftouter (PricingTable | where Tier == "Cold"    | project EffectiveRedundancy=Redundancy, ColdCap=CapPerGB, ColdW=WritePer10k, ColdR=ReadPer10k, ColdO=OtherPer10k, ColdRet=RetrPerGB) on EffectiveRedundancy
+| join kind=leftouter (PricingTable | where Tier == "Archive" | project EffectiveRedundancy=Redundancy, ArchCap=CapPerGB, ArchW=WritePer10k, ArchR=ReadPer10k, ArchO=OtherPer10k, ArchRet=RetrPerGB, ArchSupported=SupportsTier) on EffectiveRedundancy
+| extend SizeGB = SizeBytes / exp2(30), Factor = 30.4375 / coalesce(ObservationDays, RequestedDays)
+| extend pR = todouble(ReadOps)*Factor, pW = todouble(WriteOps)*Factor, pO = todouble(OtherOps)*Factor, pRetGB = (todouble(ReadBytes)/exp2(30))*Factor
+| extend HotCost  = (SizeGB*HotCap)  + ((pR/10000.0)*HotR)  + ((pW/10000.0)*HotW)  + ((pO/10000.0)*HotO)
+| extend CoolCost = (SizeGB*CoolCap) + ((pR/10000.0)*CoolR) + ((pW/10000.0)*CoolW) + ((pO/10000.0)*CoolO) + (pRetGB*CoolRet)
+| extend ColdCost = (SizeGB*ColdCap) + ((pR/10000.0)*ColdR) + ((pW/10000.0)*ColdW) + ((pO/10000.0)*ColdO) + (pRetGB*ColdRet)
+| extend ArchElig = IncludeArchive and coalesce(ArchSupported, false)
+| extend ArchCost = iff(not(ArchElig), real(1e9), (SizeGB*ArchCap) + ((pR/10000.0)*ArchR) + ((pW/10000.0)*ArchW) + ((pO/10000.0)*ArchO) + (pRetGB*ArchRet))
+| extend CurrentCost = iff(ObservedTier == "Hot", HotCost, CoolCost)
+| extend DaysInTier = iff(isnotnull(LastTierEntryOrWriteTime), todouble(datetime_diff('second', WindowEnd, LastTierEntryOrWriteTime))/86400.0, real(null))
+| extend CoolEarlyPenalty = iff(ObservedTier == "Cool" and ArgKind !~ "BlobStorage" and isnotnull(DaysInTier) and DaysInTier < CoolMinDays, ((CoolMinDays - DaysInTier)/30.4375) * CoolCap * SizeGB, 0.0)
+| extend tCool = iff(ObservedTier == "Hot", CoolW / 10000.0, 0.0)
+| extend tCold = (ColdW / 10000.0) + CoolEarlyPenalty
+| extend tArch = (ArchW / 10000.0) + CoolEarlyPenalty
+| extend nCool = iff(ObservedTier == "Hot", ((CurrentCost - CoolCost)*ProjectionMonths) - tCool, real(-1e9))
+| extend nCold = ((CurrentCost - ColdCost)*ProjectionMonths) - tCold
+| extend nArch = iff(ArchElig, ((CurrentCost - ArchCost)*ProjectionMonths) - tArch, real(-1e9))
+| extend BestNet = max_of(nCool, nCold, nArch)
+| extend RecommendedTier = case(BestNet == nCold, "Cold", BestNet == nCool, "Cool", BestNet == nArch, "Archive", ObservedTier)
+| extend RecommendedCost = case(RecommendedTier == "Cold", ColdCost, RecommendedTier == "Cool", CoolCost, RecommendedTier == "Archive", ArchCost, CurrentCost)
+| extend TransCost = case(RecommendedTier == "Cold", tCold, RecommendedTier == "Cool", tCool, RecommendedTier == "Archive", tArch, 0.0)
+| extend MonthlySavings = CurrentCost - RecommendedCost
+| extend SavingsPct = iff(CurrentCost > 0.0, (MonthlySavings / CurrentCost) * 100.0, 0.0)
+| extend Confidence = iff(SizeConf == "High" and TierConf == "High" and coalesce(RawSpanDays, 0.0) >= 14.0, "High", "Medium")
+| where RecommendedTier != ObservedTier and MonthlySavings >= MinimumMonthlySavings and SavingsPct >= MinimumSavingsPercent and BestNet > 0.0 and ConfidenceRank(Confidence) >= MinConfRank
+| sort by BestNet desc
+| take MaximumResults
+| project
+    StorageAccount = AccountName,
+    Container = ContainerName,
+    BlobIdentity = BlobId,
+    BlobPath,
+    EstimatedSizeGB = round(SizeGB, 4),
+    ObservedCurrentTier = ObservedTier,
+    RecommendedTier,
+    TransitionPath = strcat(ObservedTier, " -> ", RecommendedTier),
+    MonthlyRetrievedGB = round(pRetGB, 4),
+    CurrentMonthlyCost = round(CurrentCost, 4),
+    RecommendedMonthlyCost = round(RecommendedCost, 4),
+    MonthlySavings = round(MonthlySavings, 4),
+    TransitionCost = round(TransCost, 6),
+    ProjectedNetSavings = round(BestNet, 4),
+    PaybackMonths = round(TransCost / MonthlySavings, 3),
+    Confidence

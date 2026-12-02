@@ -1,0 +1,46 @@
+// ============================================================================
+// Query 04: Storage Account Discovery (Cascading Filter Source)
+// Purpose:  Discovers all storage accounts emitting StorageBlobLogs within the
+//           selected observation period, normalized by canonical lowercase ARM
+//           resource ID, subscription, resource group, region, and default tier.
+// ============================================================================
+let ObservationWindow = 30d;
+let SubscriptionFilter = dynamic([]); // Empty = All subscriptions
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, _SubscriptionId: string,
+    AccountName: string, Location: string, AccessTier: string
+)[];
+union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated > ago(ObservationWindow)
+    | project TimeGenerated,
+              _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]),
+              _SubscriptionId = tolower(tostring(column_ifexists("_SubscriptionId", ""))),
+              AccountName = tostring(AccountName),
+              Location = tolower(tostring(column_ifexists("Location", ""))),
+              AccessTier = tostring(column_ifexists("AccessTier", ""))
+)
+| where isnotempty(_ResourceId)
+| extend ParsedSubId = iff(isnotempty(_SubscriptionId), _SubscriptionId, tostring(split(_ResourceId, "/")[2]))
+| extend ResourceGroup = tostring(split(_ResourceId, "/")[4])
+| extend ResolvedAccountName = iff(isnotempty(AccountName), AccountName, tostring(split(_ResourceId, "/")[8]))
+| where array_length(SubscriptionFilter) == 0 or ParsedSubId in (SubscriptionFilter) or strcat("/subscriptions/", ParsedSubId) in (SubscriptionFilter)
+| extend TierTs = iff(isnotempty(AccessTier), TimeGenerated, datetime(1970-01-01)), TierVal = iff(isnotempty(AccessTier), AccessTier, "")
+| summarize
+    TransactionCount = count(),
+    FirstObservedUtc = min(TimeGenerated),
+    LastObservedUtc = max(TimeGenerated),
+    Location = take_anyif(Location, isnotempty(Location)),
+    arg_max(TierTs, TierVal)
+    by StorageAccountResourceId = _ResourceId, SubscriptionId = ParsedSubId, ResourceGroup, AccountName = ResolvedAccountName
+| project
+    SubscriptionId,
+    ResourceGroup,
+    AccountName,
+    StorageAccountResourceId,
+    Location = iff(isnotempty(Location), Location, "unknown"),
+    ObservedAccountTier = iff(isnotempty(TierVal), TierVal, "Unknown"),
+    TransactionCount,
+    FirstObservedUtc,
+    LastObservedUtc
+| order by AccountName asc

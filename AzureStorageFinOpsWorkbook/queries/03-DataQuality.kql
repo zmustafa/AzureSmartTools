@@ -1,0 +1,96 @@
+// ============================================================================
+// Query 03: Data Quality, Log Coverage & Diagnostic Readiness
+// Purpose:  Evaluates per-account log coverage, missing blob size/tier rates,
+//           unclassified operations, unsupported blob types (Append/Page),
+//           and SAS query-parameter hygiene indicators.
+// ============================================================================
+let WindowEnd = now();
+let RequestedDays = 30.0;
+let WindowStart = WindowEnd - totimespan(RequestedDays * 1d);
+let KnownOperations = dynamic([
+    "GetBlob","QueryBlobContents","ReadFile","GetFileProperties","GetPathStatus","GetPathAccessControl",
+    "PutBlob","PutBlobFromURL","PutBlock","PutBlockFromURL","PutBlockList","AppendBlock","AppendBlockThroughCopy",
+    "SealBlob","PutPage","CopyBlob","CopyBlobFromURL","UndeleteBlob","CreateFilesystem","SetFilesystemProperties",
+    "CreatePathFile","CreatePathDir","AppendFile","FlushFile","SetFileProperties","SetPathAccessControl",
+    "SetPathAccessControlRecursive","RenamePathFile","RenamePathDir","ListBlobs","ListContainers","CreateContainer",
+    "RestoreContainer","FindBlobsByTags","ListFilesystems","ListFilesystemDir","ListFilesystemFile",
+    "GetBlobProperties","GetBlobMetadata","GetBlobTags","GetBlockList","SetBlobProperties","SetBlobMetadata",
+    "SetBlobTags","SetBlobExpiry","SnapshotBlob","AcquireBlobLease","RenewBlobLease","ReleaseBlobLease",
+    "BreakBlobLease","ChangeBlobLease","LeaseFile","AbortCopyBlob","IncrementalCopyBlob","GetAccountInformation",
+    "GetBlobServiceProperties","SetBlobServiceProperties","GetBlobServiceStats","GetUserDelegationKey",
+    "BlobPreflightRequest","GetContainerProperties","GetContainerMetadata","GetContainerACL","SetContainerMetadata",
+    "SetContainerACL","GetFilesystemProperties","AcquireContainerLease","RenewContainerLease","ReleaseContainerLease",
+    "BreakContainerLease","ChangeContainerLease","GetContainerServiceMetadata","SetContainerServiceMetadata","SetBlobTier","DeleteBlob",
+    "DeleteContainer","DeleteFile","DeleteDirectory","DeleteFilesystem"
+]);
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, AccountName: string, Category: string,
+    OperationName: string, ObjectKey: string, Uri: string, StatusCode: string,
+    StatusText: string, AccessTier: string, ContentLengthHeader: long,
+    RequestBodySize: long, ResponseBodySize: long
+)[];
+let Base = union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated, _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]), AccountName = tostring(AccountName),
+              Category = tostring(Category), OperationName = tostring(OperationName),
+              ObjectKey = tostring(ObjectKey), Uri = tostring(Uri), StatusCode = tostring(StatusCode),
+              StatusText = tostring(StatusText), AccessTier = tostring(column_ifexists("AccessTier", "")),
+              ContentLengthHeader = tolong(column_ifexists("ContentLengthHeader", long(0))),
+              RequestBodySize = tolong(RequestBodySize), ResponseBodySize = tolong(ResponseBodySize)
+);
+Base
+| extend CleanKey = trim(@'["\s]+', ObjectKey)
+| extend ParsedUri = parse_url(Uri)
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(
+    isnotempty(RawNoSlash) and isnotempty(AccountName) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"),
+    substring(RawNoSlash, strlen(AccountName) + 1),
+    iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", tostring(ParsedUri.Path))))
+)
+| extend SlashIdx = indexof(RelPath, "/")
+| extend ContainerName = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx))
+| extend RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
+| extend ResType = tolower(tostring(ParsedUri.["Query Parameters"].restype))
+| extend IsBlobScoped = isnotempty(ContainerName) and isnotempty(RawBlob) and not(ResType in ("container", "filesystem"))
+| extend BlobId = iff(IsBlobScoped, strcat(_ResourceId, "|", url_decode(ContainerName), "|", url_decode(RawBlob)), "")
+| extend IsSuccess = StatusCode in ("200", "201", "202", "204", "206")
+| extend HasReliableSizeSignal = IsBlobScoped and (
+    (OperationName == "PutBlob" and StatusCode == "201" and iff(ContentLengthHeader > 0, ContentLengthHeader, coalesce(RequestBodySize, long(0))) > 0)
+    or (OperationName in ("GetBlob", "ReadFile") and StatusCode == "200" and ResponseBodySize > 0)
+    or (OperationName in ("PutBlockList", "FlushFile") and StatusCode in ("200", "201"))
+)
+| extend HasTierSignal = isnotempty(AccessTier) or isnotempty(tostring(column_ifexists("DestinationAccessTier", "")))
+| extend IsUnclassifiedOp = not(OperationName in (KnownOperations))
+| extend IsUnsupportedBlobTypeOp = OperationName in ("AppendBlock", "AppendBlockThroughCopy", "SealBlob", "PutPage")
+| extend HasSasInRawUri = Uri has "sig="
+| summarize
+    EarliestLogUtc = min(TimeGenerated),
+    LatestLogUtc = max(TimeGenerated),
+    TotalTransactions = count(),
+    ObservedBlobs = dcountif(BlobId, isnotempty(BlobId)),
+    BlobsWithSizeSignal = dcountif(BlobId, isnotempty(BlobId) and HasReliableSizeSignal),
+    BlobsWithTierSignal = dcountif(BlobId, isnotempty(BlobId) and HasTierSignal),
+    UnclassifiedTransactions = countif(IsUnclassifiedOp),
+    UnclassifiedOperationNames = make_set_if(OperationName, IsUnclassifiedOp, 20),
+    UnsupportedAppendOrPageOps = countif(IsUnsupportedBlobTypeOp),
+    SasUriRequestsScrubbed = countif(HasSasInRawUri),
+    CategoriesLogged = make_set(Category, 5)
+    by StorageAccountResourceId = _ResourceId, AccountName
+| extend ObservedSpanDays = round(todouble(datetime_diff('second', LatestLogUtc, EarliestLogUtc)) / 86400.0, 2)
+| extend CoverageRatioPct = round(min_of(100.0, (ObservedSpanDays / RequestedDays) * 100.0), 1)
+| extend BlobsMissingSizeEstimate = max_of(0, ObservedBlobs - BlobsWithSizeSignal)
+| extend BlobsMissingTierSignal = max_of(0, ObservedBlobs - BlobsWithTierSignal)
+| extend CoverageConfidence = case(
+    TotalTransactions == 0, "None",
+    CoverageRatioPct >= 80.0 and array_length(CategoriesLogged) >= 2, "High",
+    CoverageRatioPct >= 25.0, "Medium",
+    "Low (Short Observation Span)"
+)
+| project StorageAccountResourceId, AccountName, RequestedPeriodDays = RequestedDays,
+          EarliestLogUtc, LatestLogUtc, ObservedSpanDays, CoverageRatioPct, CoverageConfidence,
+          CategoriesLogged, TotalTransactions, ObservedBlobs,
+          BlobsMissingSizeEstimate, BlobsMissingTierSignal,
+          UnclassifiedTransactions, UnclassifiedOperationNames,
+          UnsupportedAppendOrPageOps, SasUriRequestsScrubbed
+| order by TotalTransactions desc

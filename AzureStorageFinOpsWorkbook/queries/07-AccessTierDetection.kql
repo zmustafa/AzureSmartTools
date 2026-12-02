@@ -1,0 +1,148 @@
+// ============================================================================
+// Query 07: Access Tier Evidence & Retention Window Detection
+// Purpose:  Establishes each observed blob's current access tier and tier
+//           evidence quality without inventing unlogged header fields.
+// Notes:    Standard StorageBlobLogs logs AccessTier (account default tier),
+//           SourceAccessTier, and RehydratePriority, while DestinationAccessTier
+//           only exists if added via custom DCR. When SetBlobTier is observed
+//           without DestinationAccessTier, TierConfidence is downgraded because
+//           the blob explicitly diverged from the account default tier.
+// ============================================================================
+let WindowEnd = now();
+let WindowStart = WindowEnd - 30d;
+let UserAssumedDefaultTier = ""; // Optional scenario override ("Hot", "Cool", "Cold")
+let AccountMetadataJson = '[]';  // Optional ARG enrichment array: [{"id":"...","defaultTier":"Hot","sku":"Standard_LRS","kind":"StorageV2","hns":false}]
+let AccountMeta = print Raw = dynamic(null)
+    | extend Parsed = parse_json(AccountMetadataJson)
+    | mv-expand Item = iff(array_length(Parsed) == 0, dynamic([{"id":"","defaultTier":"","sku":"","kind":"","hns":false}]), Parsed)
+    | project
+        StorageAccountResourceId = tolower(tostring(Item.id)),
+        ArgDefaultTier = tostring(Item.defaultTier),
+        ArgSku = tostring(Item.sku),
+        ArgKind = tostring(Item.kind),
+        ArgIsHns = tobool(Item.hns)
+    | where isnotempty(StorageAccountResourceId);
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, AccountName: string,
+    OperationName: string, ObjectKey: string, Uri: string, StatusCode: string,
+    AccessTier: string, SourceAccessTier: string, RehydratePriority: string
+)[];
+union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated,
+              _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]),
+              AccountName = tostring(AccountName),
+              OperationName = tostring(OperationName),
+              ObjectKey = tostring(ObjectKey),
+              Uri = tostring(Uri),
+              StatusCode = tostring(StatusCode),
+              AccessTier = tostring(column_ifexists("AccessTier", "")),
+              SourceAccessTier = tostring(column_ifexists("SourceAccessTier", "")),
+              DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", "")),
+              RehydratePriority = tostring(column_ifexists("RehydratePriority", ""))
+)
+| extend DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", ""))
+| extend CleanKey = trim(@'["\s]+', ObjectKey)
+| extend ParsedUri = parse_url(Uri)
+| extend ResTypeParam = tolower(tostring(ParsedUri.["Query Parameters"].restype))
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(
+    isnotempty(RawNoSlash) and isnotempty(AccountName) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"),
+    substring(RawNoSlash, strlen(AccountName) + 1),
+    iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", tostring(ParsedUri.Path))))
+)
+| extend SlashIdx = indexof(RelPath, "/")
+| extend RawContainer = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx))
+| extend RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
+| where isnotempty(RawContainer) and isnotempty(RawBlob) and not(ResTypeParam in ("container", "filesystem"))
+| where StatusCode in ("200", "201", "202", "204", "206")
+| extend ContainerName = url_decode(RawContainer)
+| extend BlobPath = url_decode(RawBlob)
+| extend BlobId = strcat(_ResourceId, "|", ContainerName, "|", BlobPath)
+| extend BlobExplicitTier = iff(OperationName in ("SetBlobTier", "PutBlob", "PutBlockList", "CopyBlob", "CopyBlobFromURL", "FlushFile") and isnotempty(AccessTier), AccessTier, DestinationAccessTier)
+| extend
+    BlobExplicitTierTs = iff(OperationName in ("SetBlobTier", "PutBlob", "PutBlockList", "CopyBlob", "CopyBlobFromURL", "FlushFile") and (isnotempty(AccessTier) or isnotempty(DestinationAccessTier)), TimeGenerated, datetime(1970-01-01)),
+    LogTierTs = iff(isnotempty(AccessTier), TimeGenerated, datetime(1970-01-01)),
+    LogAccountTierVal = iff(isnotempty(AccessTier), AccessTier, "")
+| summarize
+    LatestOpTime = max(TimeGenerated),
+    arg_max(LogTierTs, LogAccountTierVal),
+    LatestDestTierTime = maxif(TimeGenerated, isnotempty(BlobExplicitTier)),
+    arg_max(BlobExplicitTierTs, BlobExplicitTier),
+    LastSetBlobTierTime = maxif(TimeGenerated, OperationName == "SetBlobTier"),
+    SetBlobTierCount = countif(OperationName == "SetBlobTier"),
+    LastCreationOrOverwriteTime = maxif(TimeGenerated, OperationName in ("PutBlob", "PutBlobFromURL", "PutBlockList", "CopyBlob", "CopyBlobFromURL", "FlushFile")),
+    ObservedRehydrate = countif(isnotempty(RehydratePriority)) > 0
+    by BlobId, StorageAccountResourceId = _ResourceId, AccountName, ContainerName, BlobPath
+| join kind=leftouter AccountMeta on StorageAccountResourceId
+| extend NormalizedDestTier = case(
+    BlobExplicitTier =~ "Hot", "Hot",
+    BlobExplicitTier =~ "Cool", "Cool",
+    BlobExplicitTier =~ "Cold", "Cold",
+    BlobExplicitTier =~ "Archive", "Archive",
+    ""
+)
+| extend NormalizedLogAccountTier = case(
+    LogAccountTierVal =~ "Hot", "Hot",
+    LogAccountTierVal =~ "Cool", "Cool",
+    LogAccountTierVal =~ "Cold", "Cold",
+    LogAccountTierVal =~ "Archive", "Archive",
+    LogAccountTierVal =~ "Premium", "Premium",
+    LogAccountTierVal =~ "Smart", "Smart",
+    ""
+)
+| extend NormalizedArgTier = case(
+    ArgDefaultTier =~ "Hot", "Hot",
+    ArgDefaultTier =~ "Cool", "Cool",
+    ArgDefaultTier =~ "Cold", "Cold",
+    ArgDefaultTier =~ "Premium", "Premium",
+    ""
+)
+| extend HasUnresolvedSetBlobTier = isnotnull(LastSetBlobTierTime) and isempty(NormalizedDestTier) and (isnull(LastCreationOrOverwriteTime) or LastSetBlobTierTime > LastCreationOrOverwriteTime)
+| extend ObservedTier = case(
+    isnotempty(NormalizedDestTier), NormalizedDestTier,
+    HasUnresolvedSetBlobTier and isnotempty(UserAssumedDefaultTier), UserAssumedDefaultTier,
+    HasUnresolvedSetBlobTier, "Unknown",
+    isnotempty(NormalizedArgTier) and isnotempty(NormalizedLogAccountTier) and NormalizedArgTier == NormalizedLogAccountTier, NormalizedArgTier,
+    isnotempty(NormalizedLogAccountTier), NormalizedLogAccountTier,
+    isnotempty(NormalizedArgTier), NormalizedArgTier,
+    isnotempty(UserAssumedDefaultTier), UserAssumedDefaultTier,
+    "Unknown"
+)
+| extend TierEvidenceSource = case(
+    isnotempty(NormalizedDestTier), "ConfirmedBlobDestinationTier",
+    HasUnresolvedSetBlobTier and isnotempty(UserAssumedDefaultTier), "UserAssumedAfterSetBlobTier",
+    HasUnresolvedSetBlobTier, "SetBlobTierObservedTargetUnlogged",
+    isnotempty(NormalizedArgTier) and isnotempty(NormalizedLogAccountTier) and NormalizedArgTier == NormalizedLogAccountTier, "CorroboratedAccountTier (Logs+ARG)",
+    isnotempty(NormalizedLogAccountTier), "StorageAccountTierFromLogs",
+    isnotempty(NormalizedArgTier), "StorageAccountDefaultTierFromARG",
+    isnotempty(UserAssumedDefaultTier), "UserAssumedTier",
+    "Unknown"
+)
+| extend TierObservationTimestamp = coalesce(LatestDestTierTime, LastSetBlobTierTime, LastCreationOrOverwriteTime, LatestOpTime)
+| extend TierConfidence = case(
+    TierEvidenceSource == "ConfirmedBlobDestinationTier", "High",
+    TierEvidenceSource == "CorroboratedAccountTier (Logs+ARG)", "High",
+    TierEvidenceSource in ("StorageAccountTierFromLogs", "StorageAccountDefaultTierFromARG"), "Medium",
+    TierEvidenceSource in ("UserAssumedAfterSetBlobTier", "UserAssumedTier"), "Low",
+    "Insufficient Data"
+)
+| extend KnownTierEntryTimestamp = coalesce(LatestDestTierTime, LastSetBlobTierTime, LastCreationOrOverwriteTime)
+| project
+    BlobId,
+    StorageAccountResourceId,
+    AccountName,
+    ContainerName,
+    BlobPath,
+    ObservedTier,
+    TierEvidenceSource,
+    TierObservationTimestamp,
+    TierConfidence,
+    SetBlobTierCount,
+    KnownTierEntryTimestamp,
+    ObservedRehydrate,
+    AccountKind = iff(isnotempty(ArgKind), ArgKind, "StorageV2"),
+    AccountSku = iff(isnotempty(ArgSku), ArgSku, "Standard_LRS"),
+    IsHnsEnabled = coalesce(ArgIsHns, false)
+| order by AccountName asc, ContainerName asc, BlobPath asc

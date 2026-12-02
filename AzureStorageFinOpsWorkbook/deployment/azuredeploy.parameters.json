@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "workspaceResourceId": {
+      "value": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-monitoring/providers/Microsoft.OperationalInsights/workspaces/law-central"
+    },
+    "workbookDisplayName": {
+      "value": "Azure Storage Tier Optimization and FinOps"
+    },
+    "workbookResourceId": {
+      "value": ""
+    },
+    "defaultObservationDays": {
+      "value": 30
+    },
+    "defaultPricingRegion": {
+      "value": "eastus2"
+    },
+    "defaultRedundancy": {
+      "value": "LRS"
+    },
+    "defaultCurrency": {
+      "value": "USD"
+    },
+    "defaultMinimumMonthlySavings": {
+      "value": "1"
+    }
+  }
+}

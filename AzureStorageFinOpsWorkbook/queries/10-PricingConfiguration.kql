@@ -1,0 +1,79 @@
+// ============================================================================
+// Query 10: Configurable Pricing Matrix & Active Rate Resolution
+// Purpose:  Exposes the active FinOps pricing table across Hot, Cool, Cold,
+//           and Archive tiers without calling external runtime APIs.
+//           Supports pre-verified Microsoft retail profiles (LRS, ZRS, GRS)
+//           plus user parameter overrides.
+// ============================================================================
+let SelectedRegion = "eastus2";
+let SelectedRedundancy = "LRS"; // LRS | ZRS | GRS | Custom
+let SelectedCurrency = "USD";
+let IncludeArchive = false;
+// Optional custom parameter overrides (set > -1 to override profile rate)
+let OverrideHotCap = real(-1);
+let OverrideCoolCap = real(-1);
+let OverrideColdCap = real(-1);
+let OverrideCoolRetrieval = real(-1);
+let OverrideColdRetrieval = real(-1);
+let BaseProfiles = datatable(
+    Redundancy: string, Tier: string, TierRank: int, SupportedOnRedundancy: bool,
+    CapacityPricePerGBMonth: real, WritePricePer10k: real, ReadPricePer10k: real,
+    ListPricePer10k: real, OtherPricePer10k: real, RetrievalPricePerGB: real,
+    IngestionPricePerGB: real, MinRetentionDays: int, MinBillableObjectSizeKB: real,
+    ArchiveRehydrateReadPer10k: real, EffectiveDate: string, PricingSource: string
+)
+[
+    // East US / East US 2 - Standard GPv2 LRS (Verified Microsoft Public Retail Pay-As-You-Go, First 50 TB/mo)
+    "LRS", "Hot",     1, true,  0.0208, 0.055,  0.0044, 0.055,  0.0044, 0.00, 0.0, 0,   0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 LRS)",
+    "LRS", "Cool",    2, true,  0.0152, 0.10,   0.01,   0.055,  0.0044, 0.01, 0.0, 30,  0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 LRS)",
+    "LRS", "Cold",    3, true,  0.0036, 0.18,   0.10,   0.055,  0.0044, 0.03, 0.0, 90,  0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 LRS)",
+    "LRS", "Archive", 4, true,  0.00099,0.11,   5.50,   0.055,  0.0044, 0.02, 0.0, 180, 0.0, 5.50, "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 LRS, Standard Rehydration)",
+    // East US / East US 2 - Standard GPv2 ZRS (Archive unsupported on ZRS)
+    "ZRS", "Hot",     1, true,  0.0260, 0.0688, 0.0055, 0.0688, 0.0055, 0.00, 0.0, 0,   0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 ZRS)",
+    "ZRS", "Cool",    2, true,  0.0190, 0.125,  0.0125, 0.0688, 0.0055, 0.01, 0.0, 30,  0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 ZRS)",
+    "ZRS", "Cold",    3, true,  0.0045, 0.225,  0.125,  0.0688, 0.0055, 0.03, 0.0, 90,  0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 ZRS)",
+    "ZRS", "Archive", 4, false, real(null), real(null), real(null), real(null), real(null), real(null), real(null), 180, 0.0, real(null), "2026-01-01", "Archive unsupported on ZRS/GZRS/RA-GZRS",
+    // East US / East US 2 - Standard GPv2 GRS
+    "GRS", "Hot",     1, true,  0.0458, 0.11,   0.0044, 0.11,   0.0044, 0.00, 0.0, 0,   0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 GRS)",
+    "GRS", "Cool",    2, true,  0.0254, 0.20,   0.01,   0.11,   0.0044, 0.01, 0.0, 30,  0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 GRS)",
+    "GRS", "Cold",    3, true,  0.0081, 0.36,   0.10,   0.11,   0.0044, 0.03, 0.0, 90,  0.0, 0.0,  "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 GRS)",
+    "GRS", "Archive", 4, true,  0.00299,0.21,   5.50,   0.11,   0.0044, 0.02, 0.0, 180, 0.0, 5.50, "2026-01-01", "Microsoft Azure Retail Prices (GPv2 Block Blob, East US/East US 2 GRS)"
+];
+BaseProfiles
+| where Redundancy =~ SelectedRedundancy
+| where IncludeArchive or Tier != "Archive"
+| extend
+    CapacityPricePerGBMonth = case(
+        Tier == "Hot" and OverrideHotCap >= 0, OverrideHotCap,
+        Tier == "Cool" and OverrideCoolCap >= 0, OverrideCoolCap,
+        Tier == "Cold" and OverrideColdCap >= 0, OverrideColdCap,
+        CapacityPricePerGBMonth
+    ),
+    RetrievalPricePerGB = case(
+        Tier == "Cool" and OverrideCoolRetrieval >= 0, OverrideCoolRetrieval,
+        Tier == "Cold" and OverrideColdRetrieval >= 0, OverrideColdRetrieval,
+        RetrievalPricePerGB
+    ),
+    HasCustomOverride = (OverrideHotCap >= 0 or OverrideCoolCap >= 0 or OverrideColdCap >= 0 or OverrideCoolRetrieval >= 0 or OverrideColdRetrieval >= 0)
+| project
+    Region = SelectedRegion,
+    Redundancy,
+    StorageAccountType = "Standard General Purpose v2 / ADLS Gen2",
+    Currency = SelectedCurrency,
+    CapacityUnit = "GiB (1,073,741,824 bytes)",
+    Tier,
+    TierRank,
+    SupportedOnRedundancy,
+    CapacityPricePerGBMonth,
+    WritePricePer10k,
+    ReadPricePer10k,
+    ListPricePer10k,
+    OtherPricePer10k,
+    RetrievalPricePerGB,
+    IngestionPricePerGB,
+    MinRetentionDays,
+    MinBillableObjectSizeKB,
+    ArchiveRehydrateReadPer10k,
+    EffectiveDate,
+    PricingSource = iff(HasCustomOverride, strcat(PricingSource, " [User Parameter Override Active]"), PricingSource)
+| order by TierRank asc

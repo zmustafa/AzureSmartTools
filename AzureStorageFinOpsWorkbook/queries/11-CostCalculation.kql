@@ -1,0 +1,213 @@
+// ============================================================================
+// Query 11: Multi-Tier Recurring Monthly Cost Calculation Engine
+// Purpose:  Computes recurring monthly operating costs (Capacity, Read, Write,
+//           Other, Retrieval, Ingestion) independently across Hot, Cool, Cold,
+//           and optional Archive for every observed blob without including
+//           one-time migration charges or duplicating container List charges.
+// ============================================================================
+let WindowEnd = now();
+let RequestedDays = 30.0;
+let WindowStart = WindowEnd - totimespan(RequestedDays * 1d);
+let NormalizationFloorDays = 1.0;
+let SelectedRedundancy = "LRS";
+let IncludeArchive = false;
+let IncludeFailedOperations = true;
+let IncludeAssumedEstimates = false;
+let AssumedBlobSizeGB = 1.0;
+let Pricing = datatable(
+    Redundancy: string, Tier: string, CapPerGB: real, WritePer10k: real, ReadPer10k: real,
+    OtherPer10k: real, RetrPerGB: real, IngestPerGB: real, MinObjKB: real
+)
+[
+    "LRS","Hot",    0.0208, 0.055,  0.0044, 0.0044, 0.00, 0.0, 0.0,
+    "LRS","Cool",   0.0152, 0.10,   0.01,   0.0044, 0.01, 0.0, 0.0,
+    "LRS","Cold",   0.0036, 0.18,   0.10,   0.0044, 0.03, 0.0, 0.0,
+    "LRS","Archive",0.00099,0.11,   5.50,   0.0044, 0.02, 0.0, 0.0,
+    "ZRS","Hot",    0.0260, 0.0688, 0.0055, 0.0055, 0.00, 0.0, 0.0,
+    "ZRS","Cool",   0.0190, 0.125,  0.0125, 0.0055, 0.01, 0.0, 0.0,
+    "ZRS","Cold",   0.0045, 0.225,  0.125,  0.0055, 0.03, 0.0, 0.0,
+    "GRS","Hot",    0.0458, 0.11,   0.0044, 0.0044, 0.00, 0.0, 0.0,
+    "GRS","Cool",   0.0254, 0.20,   0.01,   0.0044, 0.01, 0.0, 0.0,
+    "GRS","Cold",   0.0081, 0.36,   0.10,   0.0044, 0.03, 0.0, 0.0,
+    "GRS","Archive",0.00299,0.21,   5.50,   0.0044, 0.02, 0.0, 0.0
+]
+| where Redundancy =~ SelectedRedundancy;
+let HotP  = toscalar(Pricing | where Tier == "Hot"     | project pack_all());
+let CoolP = toscalar(Pricing | where Tier == "Cool"    | project pack_all());
+let ColdP = toscalar(Pricing | where Tier == "Cold"    | project pack_all());
+let ArchP = toscalar(Pricing | where Tier == "Archive" | project pack_all());
+let OpMap = datatable(OperationName: string, BillingCategory: string, CountsRetrievalBytes: bool, CountsWriteBytes: bool)
+[
+    "GetBlob","Read",true,false, "QueryBlobContents","Read",true,false, "ReadFile","Read",true,false,
+    "GetFileProperties","Read",false,false, "GetPathStatus","Read",false,false, "GetPathAccessControl","Read",false,false,
+    "PutBlob","Write",false,true, "PutBlobFromURL","Write",false,true, "PutBlock","Write",false,true,
+    "PutBlockFromURL","Write",false,false, "PutBlockList","Write",false,false, "CopyBlob","Write",false,false,
+    "CopyBlobFromURL","Write",false,false, "UndeleteBlob","Write",false,false, "CreatePathFile","Write",false,true,
+    "AppendFile","Write",false,true, "FlushFile","Write",false,false, "SetFileProperties","Write",false,false,
+    "SetPathAccessControl","Write",false,false, "RenamePathFile","Write",false,false,
+    "GetBlobProperties","Other",false,false, "GetBlobMetadata","Other",false,false, "GetBlobTags","Other",false,false,
+    "GetBlockList","Other",false,false, "SetBlobProperties","Other",false,false, "SetBlobMetadata","Other",false,false,
+    "SetBlobTags","Other",false,false, "SetBlobExpiry","Other",false,false, "SnapshotBlob","Other",false,false,
+    "AcquireBlobLease","Other",false,false, "RenewBlobLease","Other",false,false, "ReleaseBlobLease","Other",false,false,
+    "BreakBlobLease","Other",false,false, "ChangeBlobLease","Other",false,false, "LeaseFile","Other",false,false,
+    "AbortCopyBlob","Other",false,false, "IncrementalCopyBlob","Other",false,false, "SetBlobTier","TierChange",false,false,
+    "DeleteBlob","Free",false,false, "DeleteFile","Free",false,false
+];
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, AccountName: string, OperationName: string,
+    ObjectKey: string, Uri: string, StatusCode: string, StatusText: string,
+    AccessTier: string, ContentLengthHeader: long, RequestBodySize: long, ResponseBodySize: long
+)[];
+let RawEvents = union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated, _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]), AccountName = tostring(AccountName),
+              OperationName = tostring(OperationName), ObjectKey = tostring(ObjectKey), Uri = tostring(Uri),
+              StatusCode = tostring(StatusCode), StatusText = tostring(StatusText),
+              AccessTier = tostring(column_ifexists("AccessTier", "")),
+              ContentLengthHeader = tolong(column_ifexists("ContentLengthHeader", long(0))),
+              RequestBodySize = tolong(RequestBodySize), ResponseBodySize = tolong(ResponseBodySize)
+);
+let AccountSpan = RawEvents
+| summarize E = min(TimeGenerated), L = max(TimeGenerated) by _ResourceId
+| extend ObservationDays = max_of(NormalizationFloorDays, todouble(datetime_diff('second', L, E)) / 86400.0);
+let Scoped = RawEvents
+| extend CleanKey = trim(@'["\s]+', ObjectKey), ParsedUri = parse_url(Uri)
+| extend ResTypeParam = tolower(tostring(ParsedUri.["Query Parameters"].restype)), FlushPositionBytes = tolong(ParsedUri.["Query Parameters"].position)
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(
+    isnotempty(RawNoSlash) and isnotempty(AccountName) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"),
+    substring(RawNoSlash, strlen(AccountName) + 1),
+    iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", tostring(ParsedUri.Path))))
+)
+| extend SlashIdx = indexof(RelPath, "/")
+| extend RawContainer = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx)), RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
+| where isnotempty(RawContainer) and isnotempty(RawBlob) and not(ResTypeParam in ("container", "filesystem"))
+| where not(OperationName in ("ListBlobs","ListContainers","CreateContainer","DeleteContainer","RestoreContainer","FindBlobsByTags","ListFilesystems","ListFilesystemDir","ListFilesystemFile","GetContainerProperties","GetContainerMetadata","GetContainerACL","SetContainerMetadata","SetContainerACL","CreateFilesystem","DeleteFilesystem","GetFilesystemProperties","SetFilesystemProperties"))
+| extend ContainerName = url_decode(RawContainer), BlobPath = url_decode(RawBlob)
+| extend BlobId = strcat(_ResourceId, "|", ContainerName, "|", BlobPath)
+| join kind=leftouter OpMap on OperationName
+| extend BillingCategory = coalesce(BillingCategory, "Unclassified")
+| extend IsSuccess = StatusCode in ("200", "201", "202", "204", "206", "304") or StatusText in~ ("Success", "PartialContent")
+| extend IsBillableOp = BillingCategory != "Free" and (IsSuccess or (IncludeFailedOperations and StatusCode startswith "4" and not(StatusCode in ("401", "403"))))
+| extend UploadBytes = iff(ContentLengthHeader > 0, ContentLengthHeader, coalesce(RequestBodySize, long(0)))
+| extend
+    PutBlobTs = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, TimeGenerated, datetime(1970-01-01)),
+    PutBlobVal = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, UploadBytes, long(null)),
+    FullReadTs = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0, TimeGenerated, datetime(1970-01-01)),
+    FullReadVal = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0, ResponseBodySize, long(null)),
+    FlushPosTs = iff(StatusCode in ("200", "201") and OperationName == "FlushFile" and FlushPositionBytes > 0, TimeGenerated, datetime(1970-01-01)),
+    FlushPosVal = iff(StatusCode in ("200", "201") and OperationName == "FlushFile" and FlushPositionBytes > 0, FlushPositionBytes, long(null)),
+    LogTierTs = iff(IsSuccess and isnotempty(AccessTier), TimeGenerated, datetime(1970-01-01)),
+    LogTierVal = iff(IsSuccess and isnotempty(AccessTier), AccessTier, "");
+let Agg = Scoped
+| summarize
+    SuccessfulOpCount = countif(IsSuccess),
+    ReadOps = countif(IsBillableOp and BillingCategory == "Read"),
+    WriteOps = countif(IsBillableOp and BillingCategory == "Write"),
+    OtherOps = countif(IsBillableOp and BillingCategory in ("Other", "TierChange", "Unclassified")),
+    ReadBytes = sumif(coalesce(ResponseBodySize, long(0)), IsSuccess and coalesce(CountsRetrievalBytes, false)),
+    WrittenBytes = sumif(UploadBytes, IsSuccess and coalesce(CountsWriteBytes, false)),
+    LastDeleteTime = maxif(TimeGenerated, IsSuccess and OperationName in ("DeleteBlob", "DeleteFile")),
+    LastMutatingWriteTime = maxif(TimeGenerated, IsSuccess and OperationName in ("PutBlob","PutBlobFromURL","PutBlockList","CopyBlob","CopyBlobFromURL","FlushFile","RenamePathFile")),
+    LastPutBlobTime = maxif(TimeGenerated, StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0),
+    arg_max(PutBlobTs, PutBlobVal),
+    LastFullReadTime = maxif(TimeGenerated, StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0),
+    arg_max(FullReadTs, FullReadVal),
+    LastFlushPosTime = maxif(TimeGenerated, StatusCode in ("200", "201") and OperationName == "FlushFile" and FlushPositionBytes > 0),
+    arg_max(FlushPosTs, FlushPosVal),
+    LastBlockCommitTime = maxif(TimeGenerated, StatusCode in ("200", "201") and OperationName in ("PutBlockList", "FlushFile")),
+    BlockCommitCount = countif(StatusCode in ("200", "201") and OperationName in ("PutBlockList", "FlushFile")),
+    HasPutBlockFromUrl = countif(IsSuccess and OperationName == "PutBlockFromURL") > 0,
+    LastSetBlobTierTime = maxif(TimeGenerated, IsSuccess and OperationName == "SetBlobTier"),
+    arg_max(LogTierTs, LogTierVal)
+    by BlobId, _ResourceId, AccountName, ContainerName, BlobPath;
+let BlockSums = Scoped
+| where StatusCode in ("200", "201", "202") and OperationName in ("PutBlock", "AppendFile")
+| join kind=inner (Agg | where isnotnull(LastBlockCommitTime) | project BlobId, LastBlockCommitTime) on BlobId
+| where TimeGenerated <= LastBlockCommitTime
+| summarize BlockSessionBytes = sum(UploadBytes) by BlobId;
+Agg
+| join kind=leftouter BlockSums on BlobId
+| join kind=leftouter AccountSpan on _ResourceId
+| where SuccessfulOpCount > 0 and not(isnotnull(LastDeleteTime) and (isnull(LastMutatingWriteTime) or LastDeleteTime > LastMutatingWriteTime))
+| extend ValidPutBlob = isnotnull(LastPutBlobTime) and (isnull(LastMutatingWriteTime) or LastPutBlobTime >= LastMutatingWriteTime)
+| extend ValidFullRead = isnotnull(LastFullReadTime) and (isnull(LastMutatingWriteTime) or LastFullReadTime >= LastMutatingWriteTime)
+| extend ValidFlushPos = isnotnull(LastFlushPosTime) and (isnull(LastMutatingWriteTime) or LastFlushPosTime >= LastMutatingWriteTime)
+| extend ValidBlockSession = isnotnull(LastBlockCommitTime) and coalesce(BlockSessionBytes, long(0)) > 0 and BlockCommitCount == 1 and not(HasPutBlockFromUrl) and (isnull(LastMutatingWriteTime) or LastBlockCommitTime >= LastMutatingWriteTime)
+| extend EstimatedBlobSizeBytes = case(
+    ValidFullRead and ValidPutBlob and LastFullReadTime >= LastPutBlobTime, todouble(FullReadVal),
+    ValidPutBlob, todouble(PutBlobVal),
+    ValidFullRead, todouble(FullReadVal),
+    ValidFlushPos, todouble(FlushPosVal),
+    ValidBlockSession, todouble(BlockSessionBytes),
+    IncludeAssumedEstimates, round(AssumedBlobSizeGB * exp2(30), 0),
+    real(null)
+)
+| extend EstimatedBlobSizeGB = iff(isnull(EstimatedBlobSizeBytes), real(null), EstimatedBlobSizeBytes / exp2(30))
+| extend MonthlyFactor = 30.4375 / coalesce(ObservationDays, RequestedDays)
+| extend ProjReadOps = todouble(ReadOps) * MonthlyFactor
+| extend ProjWriteOps = todouble(WriteOps) * MonthlyFactor
+| extend ProjOtherOps = todouble(OtherOps) * MonthlyFactor
+| extend ProjRetrievedGB = (todouble(ReadBytes) / exp2(30)) * MonthlyFactor
+| extend ProjIngestedGB = (todouble(WrittenBytes) / exp2(30)) * MonthlyFactor
+// Billable stored GB per tier honoring optional minimum object size
+| extend BillableHotGB  = iff(isnull(EstimatedBlobSizeGB), real(null), max_of(EstimatedBlobSizeGB, todouble(HotP.MinObjKB)  / 1048576.0))
+| extend BillableCoolGB = iff(isnull(EstimatedBlobSizeGB), real(null), max_of(EstimatedBlobSizeGB, todouble(CoolP.MinObjKB) / 1048576.0))
+| extend BillableColdGB = iff(isnull(EstimatedBlobSizeGB), real(null), max_of(EstimatedBlobSizeGB, todouble(ColdP.MinObjKB) / 1048576.0))
+| extend BillableArchGB = iff(isnull(EstimatedBlobSizeGB), real(null), max_of(EstimatedBlobSizeGB, todouble(ArchP.MinObjKB) / 1048576.0))
+// Hot cost breakdown
+| extend HotCapacityCost  = BillableHotGB * todouble(HotP.CapPerGB)
+| extend HotReadCost      = (ProjReadOps / 10000.0) * todouble(HotP.ReadPer10k)
+| extend HotWriteCost     = (ProjWriteOps / 10000.0) * todouble(HotP.WritePer10k)
+| extend HotOtherCost     = (ProjOtherOps / 10000.0) * todouble(HotP.OtherPer10k)
+| extend HotRetrievalCost = ProjRetrievedGB * todouble(HotP.RetrPerGB)
+| extend HotIngestionCost = ProjIngestedGB * todouble(HotP.IngestPerGB)
+| extend EstimatedHotMonthlyCost = HotCapacityCost + HotReadCost + HotWriteCost + HotOtherCost + HotRetrievalCost + HotIngestionCost
+// Cool cost breakdown
+| extend CoolCapacityCost  = BillableCoolGB * todouble(CoolP.CapPerGB)
+| extend CoolReadCost      = (ProjReadOps / 10000.0) * todouble(CoolP.ReadPer10k)
+| extend CoolWriteCost     = (ProjWriteOps / 10000.0) * todouble(CoolP.WritePer10k)
+| extend CoolOtherCost     = (ProjOtherOps / 10000.0) * todouble(CoolP.OtherPer10k)
+| extend CoolRetrievalCost = ProjRetrievedGB * todouble(CoolP.RetrPerGB)
+| extend CoolIngestionCost = ProjIngestedGB * todouble(CoolP.IngestPerGB)
+| extend EstimatedCoolMonthlyCost = CoolCapacityCost + CoolReadCost + CoolWriteCost + CoolOtherCost + CoolRetrievalCost + CoolIngestionCost
+// Cold cost breakdown
+| extend ColdCapacityCost  = BillableColdGB * todouble(ColdP.CapPerGB)
+| extend ColdReadCost      = (ProjReadOps / 10000.0) * todouble(ColdP.ReadPer10k)
+| extend ColdWriteCost     = (ProjWriteOps / 10000.0) * todouble(ColdP.WritePer10k)
+| extend ColdOtherCost     = (ProjOtherOps / 10000.0) * todouble(ColdP.OtherPer10k)
+| extend ColdRetrievalCost = ProjRetrievedGB * todouble(ColdP.RetrPerGB)
+| extend ColdIngestionCost = ProjIngestedGB * todouble(ColdP.IngestPerGB)
+| extend EstimatedColdMonthlyCost = ColdCapacityCost + ColdReadCost + ColdWriteCost + ColdOtherCost + ColdRetrievalCost + ColdIngestionCost
+// Optional Archive cost breakdown (only valid when IncludeArchive == true and Redundancy supports Archive)
+| extend EstimatedArchiveMonthlyCost = iff(
+    not(IncludeArchive) or isnull(ArchP.CapPerGB),
+    real(null),
+    (BillableArchGB * todouble(ArchP.CapPerGB))
+    + ((ProjReadOps / 10000.0) * todouble(ArchP.ReadPer10k))
+    + ((ProjWriteOps / 10000.0) * todouble(ArchP.WritePer10k))
+    + ((ProjOtherOps / 10000.0) * todouble(ArchP.OtherPer10k))
+    + (ProjRetrievedGB * todouble(ArchP.RetrPerGB))
+    + (ProjIngestedGB * todouble(ArchP.IngestPerGB))
+)
+| project
+    BlobId,
+    AccountName,
+    ContainerName,
+    BlobPath,
+    EstimatedBlobSizeGB = round(EstimatedBlobSizeGB, 6),
+    ProjectedMonthlyReadOps = round(ProjReadOps, 2),
+    ProjectedMonthlyWriteOps = round(ProjWriteOps, 2),
+    ProjectedMonthlyOtherOps = round(ProjOtherOps, 2),
+    ProjectedMonthlyRetrievedGB = round(ProjRetrievedGB, 6),
+    EstimatedHotMonthlyCost = round(EstimatedHotMonthlyCost, 6),
+    EstimatedCoolMonthlyCost = round(EstimatedCoolMonthlyCost, 6),
+    EstimatedColdMonthlyCost = round(EstimatedColdMonthlyCost, 6),
+    EstimatedArchiveMonthlyCost = round(EstimatedArchiveMonthlyCost, 6),
+    HotCapacityCost = round(HotCapacityCost, 6),
+    CoolCapacityCost = round(CoolCapacityCost, 6),
+    ColdCapacityCost = round(ColdCapacityCost, 6),
+    CoolRetrievalCost = round(CoolRetrievalCost, 6),
+    ColdRetrievalCost = round(ColdRetrievalCost, 6)
+| order by EstimatedHotMonthlyCost desc nulls last

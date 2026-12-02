@@ -1,0 +1,83 @@
+// ============================================================================
+// Query 21: Daily Access Pattern Trends & Observed Inactivity Buckets
+// Purpose:  Produces daily time-series metrics (Read ops, Write ops, List ops,
+//           Retrieved GiB, Estimated Transaction + Retrieval Costs by Tier)
+//           and classifies observed blobs into observed read-inactivity buckets
+//           (0-7d, 8-30d, 31-60d, 61-90d, 91-180d, >180d, NeverReadInWindow).
+// Note:     Inactivity buckets reflect observed StorageBlobLogs activity only,
+//           not a complete storage account blob inventory.
+// ============================================================================
+let WindowEnd = now();
+let RequestedDays = 30.0;
+let WindowStart = WindowEnd - totimespan(RequestedDays * 1d);
+let SelectedRedundancy = "LRS";
+let Mode = "DailyTrend"; // Set to "DailyTrend" or "InactivityBuckets"
+let PricingTable = datatable(Redundancy: string, Tier: string, WritePer10k: real, ReadPer10k: real, ListPer10k: real, OtherPer10k: real, RetrPerGB: real)
+[
+    "LRS","Hot",  0.055,  0.0044, 0.055,  0.0044, 0.00,
+    "LRS","Cool", 0.10,   0.01,   0.055,  0.0044, 0.01,
+    "LRS","Cold", 0.18,   0.10,   0.055,  0.0044, 0.03,
+    "ZRS","Hot",  0.0688, 0.0055, 0.0688, 0.0055, 0.00,
+    "ZRS","Cool", 0.125,  0.0125, 0.0688, 0.0055, 0.01,
+    "ZRS","Cold", 0.225,  0.125,  0.0688, 0.0055, 0.03
+]
+| where Redundancy =~ SelectedRedundancy;
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, AccountName: string, OperationName: string,
+    ObjectKey: string, Uri: string, StatusCode: string, StatusText: string,
+    AccessTier: string, ResponseBodySize: long
+)[];
+let RawEvents = union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated, _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]), AccountName = tostring(AccountName),
+              OperationName = tostring(OperationName), ObjectKey = tostring(ObjectKey), Uri = tostring(Uri),
+              StatusCode = tostring(StatusCode), StatusText = tostring(StatusText),
+              AccessTier = tostring(column_ifexists("AccessTier", "")),
+              ResponseBodySize = tolong(ResponseBodySize)
+)
+| extend IsSuccess = StatusCode in ("200","201","202","204","206","304") or StatusText in~ ("Success","PartialContent")
+| extend TierNorm = case(AccessTier =~ "Hot", "Hot", AccessTier =~ "Cool", "Cool", AccessTier =~ "Cold", "Cold", "Hot")
+| join kind=leftouter PricingTable on $left.TierNorm == $right.Tier;
+let DailyTrendResult = RawEvents
+| where Mode == "DailyTrend"
+| extend IsRead = OperationName in ("GetBlob","QueryBlobContents","ReadFile","GetFileProperties","GetPathStatus","GetPathAccessControl"),
+         IsWrite = OperationName in ("PutBlob","PutBlobFromURL","PutBlock","PutBlockFromURL","PutBlockList","CopyBlob","CreatePathFile","AppendFile","FlushFile","SetFileProperties"),
+         IsList = OperationName in ("ListBlobs","ListContainers","CreateContainer","FindBlobsByTags","ListFilesystems","ListFilesystemDir","ListFilesystemFile"),
+         IsRetrievalOp = IsSuccess and OperationName in ("GetBlob","QueryBlobContents","ReadFile")
+| summarize
+    DailyReadOperations = countif(IsSuccess and IsRead),
+    DailyWriteOperations = countif(IsSuccess and IsWrite),
+    DailyListOperations = countif(IsSuccess and IsList),
+    DailyRetrievedGB = round(todouble(sumif(coalesce(ResponseBodySize, long(0)), IsRetrievalOp)) / exp2(30), 6),
+    DailyEstimatedTransactionAndRetrievalCost = round(
+        sum(
+            iff(IsSuccess and IsRead, coalesce(ReadPer10k, 0.0044)/10000.0, 0.0)
+            + iff(IsSuccess and IsWrite, coalesce(WritePer10k, 0.055)/10000.0, 0.0)
+            + iff(IsSuccess and IsList, coalesce(ListPer10k, 0.055)/10000.0, 0.0)
+            + iff(IsRetrievalOp, (todouble(coalesce(ResponseBodySize, long(0)))/exp2(30)) * coalesce(RetrPerGB, 0.0), 0.0)
+        ), 6)
+    by DayUtc = bin(TimeGenerated, 1d), ObservedAccountTier = iff(isnotempty(AccessTier), AccessTier, "Unknown")
+| order by DayUtc asc, ObservedAccountTier asc;
+let InactivityResult = RawEvents
+| where Mode == "InactivityBuckets"
+| extend CleanKey = trim(@'["\s]+', ObjectKey), ParsedUri = parse_url(Uri)
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(isnotempty(RawNoSlash) and isnotempty(AccountName) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"), substring(RawNoSlash, strlen(AccountName) + 1), RawNoSlash)
+| extend SlashIdx = indexof(RelPath, "/")
+| where SlashIdx > 0
+| extend BlobId = strcat(_ResourceId, "|", url_decode(substring(RelPath, 0, SlashIdx)), "|", url_decode(substring(RelPath, SlashIdx + 1)))
+| summarize LastRead = maxif(TimeGenerated, IsSuccess and OperationName in ("GetBlob","QueryBlobContents","ReadFile")) by BlobId
+| extend DaysSinceRead = iff(isnull(LastRead), real(null), todouble(datetime_diff('second', WindowEnd, LastRead)) / 86400.0)
+| extend ObservedInactivityBucket = case(
+    isnull(DaysSinceRead), "Unknown (No Read Observed in Window)",
+    DaysSinceRead <= 7.0,   "0 to 7 days",
+    DaysSinceRead <= 30.0,  "8 to 30 days",
+    DaysSinceRead <= 60.0,  "31 to 60 days",
+    DaysSinceRead <= 90.0,  "61 to 90 days",
+    DaysSinceRead <= 180.0, "91 to 180 days",
+    "More than 180 days"
+)
+| summarize ObservedBlobCount = count() by ObservedInactivityBucket
+| order by ObservedInactivityBucket asc;
+union isfuzzy=true DailyTrendResult, InactivityResult

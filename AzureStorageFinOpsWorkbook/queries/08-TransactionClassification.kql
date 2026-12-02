@@ -1,0 +1,139 @@
+// ============================================================================
+// Query 08: Transaction Billing Classification & Unclassified Audit
+// Purpose:  Maps Azure Storage Blob REST and ADLS Gen2 DFS operations to
+//           documented Microsoft billing categories (Read, Write, List, Other,
+//           TierChange, Free, Unclassified) and separates successful, partial
+//           (HTTP 206), billable authenticated failures, and auth/server errors.
+// Source:   https://learn.microsoft.com/en-us/azure/storage/blobs/map-rest-apis-transaction-categories
+// ============================================================================
+let WindowEnd = now();
+let WindowStart = WindowEnd - 30d;
+let IncludeFailedOperations = true;
+let OpMap = datatable(OperationName: string, BillingCategory: string, OpScope: string, CountsRetrievalBytes: bool, CountsWriteBytes: bool)
+[
+    // Read Operations
+    "GetBlob",                      "Read",       "Blob",      true,  false,
+    "QueryBlobContents",            "Read",       "Blob",      true,  false,
+    "ReadFile",                     "Read",       "Blob",      true,  false,
+    "GetFileProperties",            "Read",       "Blob",      false, false,
+    "GetPathStatus",                "Read",       "Blob",      false, false,
+    "GetPathAccessControl",         "Read",       "Blob",      false, false,
+    // Write Operations
+    "PutBlob",                      "Write",      "Blob",      false, true,
+    "PutBlobFromURL",               "Write",      "Blob",      false, true,
+    "PutBlock",                     "Write",      "Blob",      false, true,
+    "PutBlockFromURL",              "Write",      "Blob",      false, false,
+    "PutBlockList",                 "Write",      "Blob",      false, false,
+    "AppendBlock",                  "Write",      "Blob",      false, true,
+    "AppendBlockThroughCopy",       "Write",      "Blob",      false, false,
+    "SealBlob",                     "Write",      "Blob",      false, false,
+    "PutPage",                      "Write",      "Blob",      false, true,
+    "CopyBlob",                     "Write",      "Blob",      false, false,
+    "CopyBlobFromURL",              "Write",      "Blob",      false, false,
+    "UndeleteBlob",                 "Write",      "Blob",      false, false,
+    "CreateFilesystem",             "Write",      "Container", false, false,
+    "SetFilesystemProperties",      "Write",      "Container", false, false,
+    "CreatePathFile",               "Write",      "Blob",      false, true,
+    "CreatePathDir",                "Write",      "Container", false, false,
+    "AppendFile",                   "Write",      "Blob",      false, true,
+    "FlushFile",                    "Write",      "Blob",      false, false,
+    "SetFileProperties",            "Write",      "Blob",      false, false,
+    "SetPathAccessControl",         "Write",      "Blob",      false, false,
+    "SetPathAccessControlRecursive","Write",      "Container", false, false,
+    "RenamePathFile",               "Write",      "Blob",      false, false,
+    "RenamePathDir",                "Write",      "Container", false, false,
+    // List / Iterative Read Operations (Container or Account level)
+    "ListBlobs",                    "List",       "Container", false, false,
+    "ListContainers",               "List",       "Account",   false, false,
+    "CreateContainer",              "List",       "Container", false, false,
+    "RestoreContainer",             "List",       "Container", false, false,
+    "FindBlobsByTags",              "List",       "Container", false, false,
+    "ListFilesystems",              "List",       "Account",   false, false,
+    "ListFilesystemDir",            "List",       "Container", false, false,
+    "ListFilesystemFile",           "List",       "Container", false, false,
+    // Other Operations (Standard GPv2)
+    "GetBlobProperties",            "Other",      "Blob",      false, false,
+    "GetBlobMetadata",              "Other",      "Blob",      false, false,
+    "GetBlobTags",                  "Other",      "Blob",      false, false,
+    "GetBlockList",                 "Other",      "Blob",      false, false,
+    "SetBlobProperties",            "Other",      "Blob",      false, false,
+    "SetBlobMetadata",              "Other",      "Blob",      false, false,
+    "SetBlobTags",                  "Other",      "Blob",      false, false,
+    "SetBlobExpiry",                "Other",      "Blob",      false, false,
+    "SnapshotBlob",                 "Other",      "Blob",      false, false,
+    "AcquireBlobLease",             "Other",      "Blob",      false, false,
+    "RenewBlobLease",               "Other",      "Blob",      false, false,
+    "ReleaseBlobLease",             "Other",      "Blob",      false, false,
+    "BreakBlobLease",               "Other",      "Blob",      false, false,
+    "ChangeBlobLease",              "Other",      "Blob",      false, false,
+    "LeaseFile",                    "Other",      "Blob",      false, false,
+    "AbortCopyBlob",                "Other",      "Blob",      false, false,
+    "IncrementalCopyBlob",          "Other",      "Blob",      false, false,
+    "GetAccountInformation",        "Other",      "Account",   false, false,
+    "GetBlobServiceProperties",     "Other",      "Account",   false, false,
+    "SetBlobServiceProperties",     "Other",      "Account",   false, false,
+    "GetBlobServiceStats",          "Other",      "Account",   false, false,
+    "GetUserDelegationKey",         "Other",      "Account",   false, false,
+    "BlobPreflightRequest",         "Other",      "Account",   false, false,
+    "GetContainerProperties",       "Other",      "Container", false, false,
+    "GetContainerMetadata",         "Other",      "Container", false, false,
+    "GetContainerACL",              "Other",      "Container", false, false,
+    "SetContainerMetadata",         "Other",      "Container", false, false,
+    "SetContainerACL",              "Other",      "Container", false, false,
+    "GetFilesystemProperties",      "Other",      "Container", false, false,
+    "AcquireContainerLease",        "Other",      "Container", false, false,
+    "RenewContainerLease",          "Other",      "Container", false, false,
+    "ReleaseContainerLease",        "Other",      "Container", false, false,
+    "BreakContainerLease",          "Other",      "Container", false, false,
+    "ChangeContainerLease",         "Other",      "Container", false, false,
+    "GetContainerServiceMetadata",  "Other",      "Container", false, false,
+    "SetContainerServiceMetadata",  "Other",      "Container", false, false,
+    // Tier Change Operations
+    "SetBlobTier",                  "TierChange", "Blob",      false, false,
+    // Free Delete Operations on Standard GPv2
+    "DeleteBlob",                   "Free",       "Blob",      false, false,
+    "DeleteContainer",              "Free",       "Container", false, false,
+    "DeleteFile",                   "Free",       "Blob",      false, false,
+    "DeleteDirectory",              "Free",       "Container", false, false,
+    "DeleteFilesystem",             "Free",       "Container", false, false
+];
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, AccountName: string, Category: string,
+    OperationName: string, StatusCode: string, StatusText: string,
+    RequestBodySize: long, ResponseBodySize: long, OperationCount: int
+)[];
+union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated, _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]), AccountName = tostring(AccountName),
+              Category = tostring(Category), OperationName = tostring(OperationName),
+              StatusCode = tostring(StatusCode), StatusText = tostring(StatusText),
+              RequestBodySize = tolong(RequestBodySize), ResponseBodySize = tolong(ResponseBodySize),
+              OperationCount = toint(column_ifexists("OperationCount", 0))
+)
+| join kind=leftouter OpMap on OperationName
+| extend BillingCategory = coalesce(BillingCategory, "Unclassified")
+| extend OpScope = coalesce(OpScope, "Unknown")
+| extend OutcomeClass = case(
+    StatusCode == "206" or StatusText =~ "PartialContent", "Success_PartialContent",
+    StatusCode in ("200", "201", "202", "204", "304") or StatusText =~ "Success", "Success_Full",
+    StatusCode in ("401", "403") or StatusText has "Authorization", "Failed_Auth_NonBillable",
+    StatusCode startswith "4", "Failed_Authenticated_PotentiallyBillable",
+    "Failed_ServerOrInterrupted"
+)
+| extend IsBillableTx = BillingCategory != "Free" and (
+    OutcomeClass in ("Success_Full", "Success_PartialContent")
+    or (IncludeFailedOperations and OutcomeClass == "Failed_Authenticated_PotentiallyBillable")
+)
+| summarize
+    TotalLoggedRows = count(),
+    BillableTransactions = countif(IsBillableTx),
+    SuccessfulFullOps = countif(OutcomeClass == "Success_Full"),
+    PartialContentOps = countif(OutcomeClass == "Success_PartialContent"),
+    PotentiallyBillableFailedOps = countif(OutcomeClass == "Failed_Authenticated_PotentiallyBillable"),
+    NonBillableFailedOps = countif(OutcomeClass in ("Failed_Auth_NonBillable", "Failed_ServerOrInterrupted")),
+    MultiStepSubOpRows = countif(OperationCount > 0),
+    BillableRetrievedGB = round(todouble(sumif(coalesce(ResponseBodySize, long(0)), coalesce(CountsRetrievalBytes, false) and OutcomeClass in ("Success_Full", "Success_PartialContent"))) / exp2(30), 6),
+    BillableWrittenGB = round(todouble(sumif(coalesce(RequestBodySize, long(0)), coalesce(CountsWriteBytes, false) and OutcomeClass == "Success_Full")) / exp2(30), 6)
+    by AccountName, Category, OperationName, BillingCategory, OpScope
+| order by BillingCategory asc, TotalLoggedRows desc

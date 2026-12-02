@@ -1,0 +1,82 @@
+// ============================================================================
+// Query 20: Break-Even Retrieval Volume Analysis & What-If Simulator
+// Purpose:  Computes exact monthly retrieval GiB break-even thresholds for
+//           Hot vs Cool, Hot vs Cold, and Cool vs Cold given configurable
+//           blob size, monthly read/write operations, and pricing profile,
+//           assuming other usage characteristics remain constant.
+// Formula:
+//   BreakEvenMonthlyRetrievalGB =
+//     (WarmerCapCost - ColderCapCost + WarmerTxCost - ColderTxCost)
+//     / (ColderRetrievalPricePerGB - WarmerRetrievalPricePerGB)
+// ============================================================================
+let ScenarioBlobSizeGB = 100.0;
+let ScenarioMonthlyReadOps = 5000.0;
+let ScenarioMonthlyWriteOps = 100.0;
+let ScenarioMonthlyOtherOps = 200.0;
+let ObservedMonthlyRetrievedGB = 25.0;
+let SelectedRedundancy = "LRS";
+let PricingTable = datatable(Redundancy: string, Tier: string, CapPerGB: real, WritePer10k: real, ReadPer10k: real, OtherPer10k: real, RetrPerGB: real)
+[
+    "LRS","Hot",  0.0208, 0.055,  0.0044, 0.0044, 0.00,
+    "LRS","Cool", 0.0152, 0.10,   0.01,   0.0044, 0.01,
+    "LRS","Cold", 0.0036, 0.18,   0.10,   0.0044, 0.03,
+    "ZRS","Hot",  0.0260, 0.0688, 0.0055, 0.0055, 0.00,
+    "ZRS","Cool", 0.0190, 0.125,  0.0125, 0.0055, 0.01,
+    "ZRS","Cold", 0.0045, 0.225,  0.125,  0.0055, 0.03,
+    "GRS","Hot",  0.0458, 0.11,   0.0044, 0.0044, 0.00,
+    "GRS","Cool", 0.0254, 0.20,   0.01,   0.0044, 0.01,
+    "GRS","Cold", 0.0081, 0.36,   0.10,   0.0044, 0.03
+]
+| where Redundancy =~ SelectedRedundancy;
+let HotP  = toscalar(PricingTable | where Tier == "Hot"  | project pack_all());
+let CoolP = toscalar(PricingTable | where Tier == "Cool" | project pack_all());
+let ColdP = toscalar(PricingTable | where Tier == "Cold" | project pack_all());
+let Comparisons = datatable(Comparison: string, WarmerTier: string, ColderTier: string)
+[
+    "Hot vs Cool",  "Hot",  "Cool",
+    "Hot vs Cold",  "Hot",  "Cold",
+    "Cool vs Cold", "Cool", "Cold"
+];
+Comparisons
+| extend
+    WCap = case(WarmerTier == "Hot", ScenarioBlobSizeGB * todouble(HotP.CapPerGB), ScenarioBlobSizeGB * todouble(CoolP.CapPerGB)),
+    CCap = case(ColderTier == "Cool", ScenarioBlobSizeGB * todouble(CoolP.CapPerGB), ScenarioBlobSizeGB * todouble(ColdP.CapPerGB)),
+    WTx  = case(
+        WarmerTier == "Hot", ((ScenarioMonthlyReadOps/10000.0)*todouble(HotP.ReadPer10k)) + ((ScenarioMonthlyWriteOps/10000.0)*todouble(HotP.WritePer10k)) + ((ScenarioMonthlyOtherOps/10000.0)*todouble(HotP.OtherPer10k)),
+        ((ScenarioMonthlyReadOps/10000.0)*todouble(CoolP.ReadPer10k)) + ((ScenarioMonthlyWriteOps/10000.0)*todouble(CoolP.WritePer10k)) + ((ScenarioMonthlyOtherOps/10000.0)*todouble(CoolP.OtherPer10k))
+    ),
+    CTx  = case(
+        ColderTier == "Cool", ((ScenarioMonthlyReadOps/10000.0)*todouble(CoolP.ReadPer10k)) + ((ScenarioMonthlyWriteOps/10000.0)*todouble(CoolP.WritePer10k)) + ((ScenarioMonthlyOtherOps/10000.0)*todouble(CoolP.OtherPer10k)),
+        ((ScenarioMonthlyReadOps/10000.0)*todouble(ColdP.ReadPer10k)) + ((ScenarioMonthlyWriteOps/10000.0)*todouble(ColdP.WritePer10k)) + ((ScenarioMonthlyOtherOps/10000.0)*todouble(ColdP.OtherPer10k))
+    ),
+    WRetRate = case(WarmerTier == "Hot", todouble(HotP.RetrPerGB), todouble(CoolP.RetrPerGB)),
+    CRetRate = case(ColderTier == "Cool", todouble(CoolP.RetrPerGB), todouble(ColdP.RetrPerGB))
+| extend
+    CapacityCostDelta = WCap - CCap,
+    TransactionCostDelta = WTx - CTx,
+    RetrievalPriceDeltaPerGB = CRetRate - WRetRate
+| extend RawBreakEvenGB = iff(RetrievalPriceDeltaPerGB <= 0.0, real(null), (CapacityCostDelta + TransactionCostDelta) / RetrievalPriceDeltaPerGB)
+| extend BreakEvenMonthlyRetrievalGB = iff(isnull(RawBreakEvenGB), real(null), max_of(0.0, round(RawBreakEvenGB, 4)))
+| extend BreakEvenPercentOfBlobSize = iff(isnull(BreakEvenMonthlyRetrievalGB) or ScenarioBlobSizeGB <= 0.0, real(null), round((BreakEvenMonthlyRetrievalGB / ScenarioBlobSizeGB) * 100.0, 2))
+| extend WarmerScenarioMonthlyCost = round(WCap + WTx + (ObservedMonthlyRetrievedGB * WRetRate), 4)
+| extend ColderScenarioMonthlyCost = round(CCap + CTx + (ObservedMonthlyRetrievedGB * CRetRate), 4)
+| extend PreferredPairWinner = case(
+    isnull(RawBreakEvenGB), "Undefined (Non-positive retrieval price delta)",
+    RawBreakEvenGB <= 0.0, strcat(WarmerTier, " (Transaction savings alone exceed capacity delta)"),
+    ObservedMonthlyRetrievedGB > BreakEvenMonthlyRetrievalGB, strcat(WarmerTier, " (Observed retrieval exceeds break-even)"),
+    strcat(ColderTier, " (Observed retrieval is below break-even)")
+)
+| project
+    Comparison,
+    Redundancy = SelectedRedundancy,
+    ScenarioBlobSizeGB,
+    ObservedMonthlyRetrievedGB,
+    CapacityCostDelta = round(CapacityCostDelta, 4),
+    TransactionCostDelta = round(TransactionCostDelta, 4),
+    RetrievalPriceDeltaPerGB = round(RetrievalPriceDeltaPerGB, 4),
+    BreakEvenMonthlyRetrievalGB,
+    BreakEvenPercentOfBlobSize,
+    WarmerScenarioMonthlyCost,
+    ColderScenarioMonthlyCost,
+    PreferredPairWinner,
+    MethodologyNote = "Assumes blob size, monthly read/write/other operation counts, and pricing profile remain constant while retrieval GiB varies."

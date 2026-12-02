@@ -1,0 +1,137 @@
+// ============================================================================
+// Query 12: Pairwise Tier Transition & Early Deletion Cost Model
+// Purpose:  Calculates estimated one-time migration charges from each observed
+//           blob's current tier to Hot, Cool, Cold, and optional Archive:
+//           - Cooler move (e.g. Hot->Cool, Hot->Cold, Cool->Cold):
+//               1/10,000 * Destination Write Price + Early Deletion (if Cool/Cold retention unmet)
+//           - Warmer move (e.g. Cold->Hot, Cold->Cool, Cool->Hot):
+//               1/10,000 * Source Read Price + (BlobSizeGB * Source Retrieval/GB)
+//               + Early Deletion (if Cool 30d / Cold 90d / Archive 180d unmet)
+// ============================================================================
+let WindowEnd = now();
+let RequestedDays = 30.0;
+let WindowStart = WindowEnd - totimespan(RequestedDays * 1d);
+let SelectedRedundancy = "LRS";
+let EarlyDeletionMode = "ObservedOrZeroAssumeMet"; // "ObservedOrZeroAssumeMet" | "ConservativeFullPenaltyWhenUnproven"
+let TierRates = datatable(
+    Redundancy: string, Tier: string, TierRank: int, CapPerGB: real,
+    WritePer10k: real, ReadPer10k: real, RetrPerGB: real, MinRetentionDays: real
+)
+[
+    "LRS","Hot",    1, 0.0208, 0.055,  0.0044, 0.00, 0.0,
+    "LRS","Cool",   2, 0.0152, 0.10,   0.01,   0.01, 30.0,
+    "LRS","Cold",   3, 0.0036, 0.18,   0.10,   0.03, 90.0,
+    "LRS","Archive",4, 0.00099,0.11,   5.50,   0.02, 180.0,
+    "ZRS","Hot",    1, 0.0260, 0.0688, 0.0055, 0.00, 0.0,
+    "ZRS","Cool",   2, 0.0190, 0.125,  0.0125, 0.01, 30.0,
+    "ZRS","Cold",   3, 0.0045, 0.225,  0.125,  0.03, 90.0
+]
+| where Redundancy =~ SelectedRedundancy;
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, _ResourceId: string, AccountName: string, OperationName: string,
+    ObjectKey: string, Uri: string, StatusCode: string, StatusText: string,
+    AccessTier: string, ContentLengthHeader: long, RequestBodySize: long, ResponseBodySize: long
+)[];
+let RawEvents = union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated between (WindowStart .. WindowEnd)
+    | project TimeGenerated, _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0]), AccountName = tostring(AccountName),
+              OperationName = tostring(OperationName), ObjectKey = tostring(ObjectKey), Uri = tostring(Uri),
+              StatusCode = tostring(StatusCode), StatusText = tostring(StatusText),
+              AccessTier = tostring(column_ifexists("AccessTier", "")),
+              DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", "")),
+              ContentLengthHeader = tolong(column_ifexists("ContentLengthHeader", long(0))),
+              RequestBodySize = tolong(RequestBodySize), ResponseBodySize = tolong(ResponseBodySize)
+)
+| extend DestinationAccessTier = tostring(column_ifexists("DestinationAccessTier", ""));
+let AccountCoverage = RawEvents
+| summarize E = min(TimeGenerated), L = max(TimeGenerated) by _ResourceId
+| extend AccountLogSpanDays = todouble(datetime_diff('second', L, E)) / 86400.0;
+let Scoped = RawEvents
+| extend CleanKey = trim(@'["\s]+', ObjectKey), ParsedUri = parse_url(Uri)
+| extend ResTypeParam = tolower(tostring(ParsedUri.["Query Parameters"].restype))
+| extend RawNoSlash = trim_start("/", CleanKey)
+| extend RelPath = iff(
+    isnotempty(RawNoSlash) and isnotempty(AccountName) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"),
+    substring(RawNoSlash, strlen(AccountName) + 1),
+    iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", tostring(ParsedUri.Path))))
+)
+| extend SlashIdx = indexof(RelPath, "/")
+| extend RawContainer = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx)), RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
+| where isnotempty(RawContainer) and isnotempty(RawBlob) and not(ResTypeParam in ("container", "filesystem"))
+| where StatusCode in ("200", "201", "202", "204", "206")
+| extend ContainerName = url_decode(RawContainer), BlobPath = url_decode(RawBlob)
+| extend BlobId = strcat(_ResourceId, "|", ContainerName, "|", BlobPath)
+| extend UploadBytes = iff(ContentLengthHeader > 0, ContentLengthHeader, coalesce(RequestBodySize, long(0)))
+| extend
+    PutBlobTs = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, TimeGenerated, datetime(1970-01-01)),
+    PutBlobVal = iff(StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0, UploadBytes, long(null)),
+    FullReadTs = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0, TimeGenerated, datetime(1970-01-01)),
+    FullReadVal = iff(StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0, ResponseBodySize, long(null)),
+    LogTierTs = iff(isnotempty(AccessTier), TimeGenerated, datetime(1970-01-01)),
+    LogTierVal = iff(isnotempty(AccessTier), AccessTier, ""),
+    DestTierTs = iff(isnotempty(DestinationAccessTier), TimeGenerated, datetime(1970-01-01)),
+    DestTierVal = iff(isnotempty(DestinationAccessTier), DestinationAccessTier, "");
+let BlobBase = Scoped
+| summarize
+    LastEntryOrWriteTime = maxif(TimeGenerated, OperationName in ("PutBlob","PutBlobFromURL","PutBlockList","CopyBlob","CopyBlobFromURL","FlushFile","SetBlobTier")),
+    LastPutBlobTime = maxif(TimeGenerated, StatusCode == "201" and OperationName == "PutBlob" and UploadBytes > 0),
+    arg_max(PutBlobTs, PutBlobVal),
+    LastFullReadTime = maxif(TimeGenerated, StatusCode == "200" and StatusText !~ "PartialContent" and OperationName in ("GetBlob", "ReadFile") and ResponseBodySize > 0),
+    arg_max(FullReadTs, FullReadVal),
+    LastBlockCommitTime = maxif(TimeGenerated, StatusCode in ("200", "201") and OperationName in ("PutBlockList", "FlushFile")),
+    arg_max(LogTierTs, LogTierVal),
+    arg_max(DestTierTs, DestTierVal)
+    by BlobId, _ResourceId, AccountName, ContainerName, BlobPath;
+let BlockSums = Scoped
+| where StatusCode in ("200", "201", "202") and OperationName in ("PutBlock", "AppendFile")
+| join kind=inner (BlobBase | where isnotnull(LastBlockCommitTime) | project BlobId, LastBlockCommitTime) on BlobId
+| where TimeGenerated <= LastBlockCommitTime
+| summarize BlockSessionBytes = sum(UploadBytes) by BlobId;
+BlobBase
+| join kind=leftouter BlockSums on BlobId
+| join kind=leftouter AccountCoverage on _ResourceId
+| extend BlobSizeGB = coalesce(todouble(FullReadVal), todouble(PutBlobVal), todouble(BlockSessionBytes)) / exp2(30)
+| extend CurrentTier = case(
+    DestTierVal in~ ("Hot","Cool","Cold","Archive"), strcat(toupper(substring(DestTierVal,0,1)), tolower(substring(DestTierVal,1))),
+    LogTierVal in~ ("Hot","Cool","Cold","Archive"), strcat(toupper(substring(LogTierVal,0,1)), tolower(substring(LogTierVal,1))),
+    "Unknown"
+)
+| join kind=inner (TierRates | project CurrentTier = Tier, SrcRank = TierRank, SrcCap = CapPerGB, SrcReadPer10k = ReadPer10k, SrcRetrPerGB = RetrPerGB, SrcMinRetDays = MinRetentionDays) on CurrentTier
+| extend DummyJoin = 1
+| join kind=inner (TierRates | extend DummyJoin = 1 | project DummyJoin, CandidateTier = Tier, DstRank = TierRank, DstWritePer10k = WritePer10k) on DummyJoin
+| where CurrentTier != CandidateTier
+| extend ObservedDaysInTier = iff(isnotnull(LastEntryOrWriteTime), todouble(datetime_diff('second', WindowEnd, LastEntryOrWriteTime)) / 86400.0, real(null))
+| extend EarlyDeletionRemainingDays = case(
+    SrcMinRetDays <= 0.0, 0.0,
+    isnotnull(ObservedDaysInTier), max_of(0.0, SrcMinRetDays - ObservedDaysInTier),
+    coalesce(AccountLogSpanDays, 0.0) >= SrcMinRetDays, 0.0, // Provably zero: no write/tier-change occurred in the entire retention span
+    EarlyDeletionMode == "ConservativeFullPenaltyWhenUnproven", max_of(0.0, SrcMinRetDays - coalesce(AccountLogSpanDays, 0.0)),
+    0.0
+)
+| extend EarlyDeletionConfidenceStatus = case(
+    SrcMinRetDays <= 0.0 or isnotnull(ObservedDaysInTier) or coalesce(AccountLogSpanDays, 0.0) >= SrcMinRetDays, "Verified",
+    "UnprovenTierEntryDate"
+)
+| extend IsCoolerTransition = DstRank > SrcRank
+| extend TierChangeTransactionCost = iff(IsCoolerTransition, DstWritePer10k / 10000.0, SrcReadPer10k / 10000.0)
+| extend ApplicableRetrievalCost = iff(IsCoolerTransition or isnull(BlobSizeGB), 0.0, BlobSizeGB * SrcRetrPerGB)
+| extend ApplicableEarlyDeletionCost = iff(isnull(BlobSizeGB), real(null), (EarlyDeletionRemainingDays / 30.4375) * SrcCap * BlobSizeGB)
+| extend EstimatedTransitionCost = iff(isnull(BlobSizeGB), real(null), TierChangeTransactionCost + ApplicableRetrievalCost + ApplicableEarlyDeletionCost)
+| project
+    BlobId,
+    AccountName,
+    ContainerName,
+    BlobPath,
+    BlobSizeGB = round(BlobSizeGB, 6),
+    CurrentTier,
+    CandidateTier,
+    TransitionDirection = iff(IsCoolerTransition, "Down-Tier (Cooler)", "Up-Tier (Warmer)"),
+    ObservedDaysInTier = round(ObservedDaysInTier, 2),
+    EarlyDeletionRemainingDays = round(EarlyDeletionRemainingDays, 2),
+    EarlyDeletionConfidenceStatus,
+    TierChangeTransactionCost = round(TierChangeTransactionCost, 6),
+    ApplicableRetrievalCost = round(ApplicableRetrievalCost, 6),
+    ApplicableEarlyDeletionCost = round(ApplicableEarlyDeletionCost, 6),
+    EstimatedTransitionCost = round(EstimatedTransitionCost, 6)
+| order by AccountName asc, BlobPath asc, CandidateTier asc

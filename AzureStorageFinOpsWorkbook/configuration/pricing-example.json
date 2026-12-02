@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schemaVersion": "1.0.0",
+  "description": "Reference pricing profiles for Azure Blob Storage (General Purpose v2 / ADLS Gen2 Block Blobs). Rates are verified against Microsoft public retail pricing as of 2026 and can be overridden via native Azure Monitor Workbook parameters or the KQL PricingProfiles table. Capacity rates are expressed per GB-month (1 GiB = 1,073,741,824 bytes binary unit used by Azure Storage metering).",
+  "defaultProfileId": "eastus2-lrs-gpv2-usd",
+  "profiles": [
+    {
+      "profileId": "eastus2-lrs-gpv2-usd",
+      "region": "eastus2",
+      "displayRegion": "East US / East US 2",
+      "redundancy": "LRS",
+      "accountKind": "StorageV2",
+      "currency": "USD",
+      "effectiveDate": "2026-01-01",
+      "capacityUnit": "GiB (1024^3 bytes)",
+      "pricingSource": "Microsoft Azure Retail Prices (Public Pay-As-You-Go, First 50 TB/month tier) - https://azure.microsoft.com/pricing/details/storage/blobs/",
+      "isIllustrative": false,
+      "tiers": {
+        "Hot": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.0208,
+          "writePricePer10k": 0.055,
+          "readPricePer10k": 0.0044,
+          "listPricePer10k": 0.055,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.0,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 0,
+          "minBillableObjectSizeKB": 0,
+          "rehydrationStandardReadPricePer10k": 0.0,
+          "rehydrationHighReadPricePer10k": 0.0,
+          "rehydrationStandardRetrievalPricePerGB": 0.0,
+          "rehydrationHighRetrievalPricePerGB": 0.0
+        },
+        "Cool": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.0152,
+          "writePricePer10k": 0.10,
+          "readPricePer10k": 0.01,
+          "listPricePer10k": 0.055,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.01,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 30,
+          "minBillableObjectSizeKB": 0,
+          "rehydrationStandardReadPricePer10k": 0.0,
+          "rehydrationHighReadPricePer10k": 0.0,
+          "rehydrationStandardRetrievalPricePerGB": 0.0,
+          "rehydrationHighRetrievalPricePerGB": 0.0
+        },
+        "Cold": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.0036,
+          "writePricePer10k": 0.18,
+          "readPricePer10k": 0.10,
+          "listPricePer10k": 0.055,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.03,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 90,
+          "minBillableObjectSizeKB": 0,
+          "rehydrationStandardReadPricePer10k": 0.0,
+          "rehydrationHighReadPricePer10k": 0.0,
+          "rehydrationStandardRetrievalPricePerGB": 0.0,
+          "rehydrationHighRetrievalPricePerGB": 0.0
+        },
+        "Archive": {
+          "enabled": false,
+          "capacityPricePerGBMonth": 0.00099,
+          "writePricePer10k": 0.11,
+          "readPricePer10k": 5.50,
+          "listPricePer10k": 0.055,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.02,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 180,
+          "minBillableObjectSizeKB": 0,
+          "rehydrationStandardReadPricePer10k": 5.50,
+          "rehydrationHighReadPricePer10k": 55.00,
+          "rehydrationStandardRetrievalPricePerGB": 0.02,
+          "rehydrationHighRetrievalPricePerGB": 0.10
+        }
+      }
+    },
+    {
+      "profileId": "eastus2-zrs-gpv2-usd",
+      "region": "eastus2",
+      "displayRegion": "East US / East US 2",
+      "redundancy": "ZRS",
+      "accountKind": "StorageV2",
+      "currency": "USD",
+      "effectiveDate": "2026-01-01",
+      "capacityUnit": "GiB (1024^3 bytes)",
+      "pricingSource": "Microsoft Azure Retail Prices (Public Pay-As-You-Go, ZRS, First 50 TB/month tier) - Archive unsupported on ZRS",
+      "isIllustrative": false,
+      "tiers": {
+        "Hot": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.026,
+          "writePricePer10k": 0.0688,
+          "readPricePer10k": 0.0055,
+          "listPricePer10k": 0.0688,
+          "otherPricePer10k": 0.0055,
+          "dataRetrievalPricePerGB": 0.0,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 0,
+          "minBillableObjectSizeKB": 0
+        },
+        "Cool": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.019,
+          "writePricePer10k": 0.125,
+          "readPricePer10k": 0.0125,
+          "listPricePer10k": 0.0688,
+          "otherPricePer10k": 0.0055,
+          "dataRetrievalPricePerGB": 0.01,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 30,
+          "minBillableObjectSizeKB": 0
+        },
+        "Cold": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.0045,
+          "writePricePer10k": 0.225,
+          "readPricePer10k": 0.125,
+          "listPricePer10k": 0.0688,
+          "otherPricePer10k": 0.0055,
+          "dataRetrievalPricePerGB": 0.03,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 90,
+          "minBillableObjectSizeKB": 0
+        },
+        "Archive": {
+          "enabled": false,
+          "supported": false,
+          "unsupportedReason": "Azure Archive access tier is not supported on ZRS, GZRS, or RA-GZRS storage accounts."
+        }
+      }
+    },
+    {
+      "profileId": "eastus2-grs-gpv2-usd",
+      "region": "eastus2",
+      "displayRegion": "East US / East US 2",
+      "redundancy": "GRS",
+      "accountKind": "StorageV2",
+      "currency": "USD",
+      "effectiveDate": "2026-01-01",
+      "capacityUnit": "GiB (1024^3 bytes)",
+      "pricingSource": "Microsoft Azure Retail Prices (Public Pay-As-You-Go, GRS, First 50 TB/month tier) - excludes geo-replication bandwidth per GB",
+      "isIllustrative": false,
+      "tiers": {
+        "Hot": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.0458,
+          "writePricePer10k": 0.11,
+          "readPricePer10k": 0.0044,
+          "listPricePer10k": 0.11,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.0,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 0,
+          "minBillableObjectSizeKB": 0
+        },
+        "Cool": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.0254,
+          "writePricePer10k": 0.20,
+          "readPricePer10k": 0.01,
+          "listPricePer10k": 0.11,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.01,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 30,
+          "minBillableObjectSizeKB": 0
+        },
+        "Cold": {
+          "enabled": true,
+          "capacityPricePerGBMonth": 0.0081,
+          "writePricePer10k": 0.36,
+          "readPricePer10k": 0.10,
+          "listPricePer10k": 0.11,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.03,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 90,
+          "minBillableObjectSizeKB": 0
+        },
+        "Archive": {
+          "enabled": false,
+          "capacityPricePerGBMonth": 0.00299,
+          "writePricePer10k": 0.21,
+          "readPricePer10k": 5.50,
+          "listPricePer10k": 0.11,
+          "otherPricePer10k": 0.0044,
+          "dataRetrievalPricePerGB": 0.02,
+          "dataIngestionPricePerGB": 0.0,
+          "minRetentionDays": 180,
+          "minBillableObjectSizeKB": 0
+        }
+      }
+    }
+  ]
+}

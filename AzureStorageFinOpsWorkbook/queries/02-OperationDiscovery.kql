@@ -1,0 +1,34 @@
+// ============================================================================
+// Query 02: Operation, Category, Status & Tier Value Discovery
+// Purpose:  Profiles all observed OperationName, Category, HTTP StatusCode,
+//           and AccessTier values in StorageBlobLogs over the observation
+//           window to validate log completeness and billing coverage.
+// ============================================================================
+let ObservationWindow = 30d;
+let EmptyLogs = datatable(
+    TimeGenerated: datetime, Category: string, OperationName: string,
+    StatusCode: string, StatusText: string, AccessTier: string,
+    RequestBodySize: long, ResponseBodySize: long, _ResourceId: string
+)[];
+union isfuzzy=true EmptyLogs, (
+    StorageBlobLogs
+    | where TimeGenerated > ago(ObservationWindow)
+    | project TimeGenerated, Category, OperationName, StatusCode = tostring(StatusCode),
+              StatusText = tostring(StatusText), AccessTier = tostring(column_ifexists("AccessTier", "")),
+              RequestBodySize = tolong(RequestBodySize), ResponseBodySize = tolong(ResponseBodySize),
+              _ResourceId = tostring(split(tolower(tostring(_ResourceId)), "/blobservices/")[0])
+)
+| summarize
+    Operations = count(),
+    DistinctAccounts = dcount(_ResourceId),
+    SuccessfulOps = countif(StatusCode in ("200", "201", "202", "204", "206", "304") or StatusText has "Success"),
+    PartialContentOps = countif(StatusCode == "206" or StatusText =~ "PartialContent"),
+    AuthFailedOps = countif(StatusCode in ("401", "403") or StatusText has "Authorization"),
+    OtherFailedOps = countif(not(StatusCode in ("200", "201", "202", "204", "206", "304", "401", "403")) and not(StatusText has "Success")),
+    TotalRequestGB = round(todouble(sum(coalesce(RequestBodySize, 0))) / exp2(30), 4),
+    TotalResponseGB = round(todouble(sum(coalesce(ResponseBodySize, 0))) / exp2(30), 4),
+    ObservedAccountTiers = make_set_if(AccessTier, isnotempty(AccessTier), 10),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated)
+    by OperationName, Category
+| order by Operations desc

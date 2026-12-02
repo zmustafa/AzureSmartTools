@@ -1,0 +1,82 @@
+// ============================================================================
+// SyntheticTestData.kql
+// Purpose:  Self-contained KQL synthetic dataset exercising edge cases in
+//           StorageBlobLogs (quoted ObjectKey, SAS query strings, HTTP 206
+//           range reads, repeated HTTP 200 downloads, duplicate filenames
+//           across containers, SetBlobTier headers, ZRS/GRS/Premium SKUs,
+//           early deletion windows, and container-level ListBlobs).
+// Usage:    Paste directly into any Azure Monitor Log Analytics workspace.
+//           Requires zero real StorageBlobLogs records to execute.
+// ============================================================================
+let NowRef = datetime(2026-12-01T12:00:00Z);
+let SyntheticStorageBlobLogs = datatable(
+    ScenarioId: string,
+    AgeDays: real,
+    _ResourceId: string,
+    _SubscriptionId: string,
+    AccountName: string,
+    Location: string,
+    Category: string,
+    OperationName: string,
+    OperationCount: int,
+    ObjectKey: string,
+    Uri: string,
+    StatusCode: string,
+    StatusText: string,
+    ReqGiB: real,
+    RespGiB: real,
+    AccessTier: string,
+    SourceAccessTier: string
+)
+[
+    // Anchor earliest log at 30d ago so LRS/GRS/ZRS accounts have full 30-day log coverage
+    "ANCHOR", 30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead", "ListBlobs", 0, "\"/sttestlrs/tc02-cool\"", "https://sttestlrs.blob.core.windows.net/tc02-cool?restype=container&comp=list&sv=2022-11-02&sig=REDACTED_TEST_SAS", "200", "Success", 0.0, 0.00001, "", "Invalid",
+    "ANCHOR", 30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestgrs", "eastus2", "StorageRead", "ListBlobs", 0, "\"/sttestgrs/tc01-grs\"",  "https://sttestgrs.blob.core.windows.net/tc01-grs?restype=container&comp=list", "200", "Success", 0.0, 0.00001, "", "Invalid",
+    "ANCHOR", 30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestzrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestzrs", "eastus2", "StorageRead", "ListBlobs", 0, "\"/sttestzrs/tc14-zrs\"",  "https://sttestzrs.blob.core.windows.net/tc14-zrs?restype=container&comp=list", "200", "Success", 0.0, 0.00001, "", "Invalid",
+    // TC01: Hot -> Cool (1,000 GiB blob in Hot GRS with 1,200 GiB read over 30d)
+    "TC01", 29.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestgrs", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestgrs/tc01-grs/archive-warm.bak\"", "https://sttestgrs.blob.core.windows.net/tc01-grs/archive-warm.bak", "201", "Success", 1000.0, 0.0, "Hot", "Invalid",
+    "TC01", 1.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestgrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestgrs/tc01-grs/archive-warm.bak\"", "https://sttestgrs.blob.core.windows.net/tc01-grs/archive-warm.bak", "200", "Success", 0.0, 1000.0, "", "Invalid",
+    "TC01", 0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestgrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestgrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestgrs/tc01-grs/archive-warm.bak\"", "https://sttestgrs.blob.core.windows.net/tc01-grs/archive-warm.bak", "206", "PartialContent", 0.0, 200.0, "", "Invalid",
+    // TC02: Cool -> Cold (500 GiB blob in Cool LRS placed 30d ago, 0 reads)
+    "TC02", 30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestlrs/tc02-cool/idle-backup.vhd\"", "https://sttestlrs.blob.core.windows.net/tc02-cool/idle-backup.vhd", "201", "Success", 500.0, 0.0, "Cool", "Invalid",
+    "TC02", 2.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlobProperties", 0, "\"/sttestlrs/tc02-cool/idle-backup.vhd\"", "https://sttestlrs.blob.core.windows.net/tc02-cool/idle-backup.vhd", "200", "Success", 0.0, 0.0, "", "Invalid",
+    // TC03: Cold -> Hot Up-Tiering (200 GiB blob in Cold LRS, 400 GiB read in 30d)
+    "TC03", 15.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc03-cold/heavy-ml-train.parquet\"", "https://sttestlrs.blob.core.windows.net/tc03-cold/heavy-ml-train.parquet", "200", "Success", 0.0, 200.0, "Cold", "Invalid",
+    "TC03", 0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc03-cold/heavy-ml-train.parquet\"", "https://sttestlrs.blob.core.windows.net/tc03-cold/heavy-ml-train.parquet", "200", "Success", 0.0, 200.0, "Cold", "Invalid",
+    // TC04: Retain Current Tier (100 GiB in Hot LRS with 200 GiB read)
+    "TC04", 20.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestlrs/tc04-hot/hot-serving.db\"", "https://sttestlrs.blob.core.windows.net/tc04-hot/hot-serving.db", "201", "Success", 100.0, 0.0, "Hot", "Invalid",
+    "TC04", 5.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc04-hot/hot-serving.db\"", "https://sttestlrs.blob.core.windows.net/tc04-hot/hot-serving.db", "200", "Success", 0.0, 200.0, "", "Invalid",
+    // TC05: Transition Penalty Rejection (1,000 GiB entered Cold 1 day ago)
+    "TC05", 1.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestlrs/tc05-penalty/recent-cold.bin\"", "https://sttestlrs.blob.core.windows.net/tc05-penalty/recent-cold.bin", "201", "Success", 1000.0, 0.0, "Cold", "Invalid",
+    "TC05", 0.1,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc05-penalty/recent-cold.bin\"", "https://sttestlrs.blob.core.windows.net/tc05-penalty/recent-cold.bin", "206", "PartialContent", 0.0, 670.0, "", "Invalid",
+    // TC06 & TC08: Unknown Blob Size & Partial Range Reads (HTTP 206 only: 3 x 10 GiB = 30 GiB)
+    "TC06_TC08", 10.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead", "GetBlob", 0, "\"/sttestlrs/tc06-partial/range-only.iso\"", "https://sttestlrs.blob.core.windows.net/tc06-partial/range-only.iso", "206", "PartialContent", 0.0, 10.0, "", "Invalid",
+    "TC06_TC08", 5.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead", "GetBlob", 0, "\"/sttestlrs/tc06-partial/range-only.iso\"", "https://sttestlrs.blob.core.windows.net/tc06-partial/range-only.iso", "206", "PartialContent", 0.0, 10.0, "", "Invalid",
+    "TC06_TC08", 1.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead", "GetBlob", 0, "\"/sttestlrs/tc06-partial/range-only.iso\"", "https://sttestlrs.blob.core.windows.net/tc06-partial/range-only.iso", "206", "PartialContent", 0.0, 10.0, "", "Invalid",
+    // TC07: Unknown Current Tier
+    "TC07", 30.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stunknown/blobservices/default", "00000000-0000-0000-0000-000000000001", "stunknown", "eastus2", "StorageRead", "GetBlob", 0, "\"/stunknown/tc07-notier/mystery.tar\"", "https://stunknown.blob.core.windows.net/tc07-notier/mystery.tar", "200", "Success", 0.0, 200.0, "", "Invalid",
+    "TC07", 0.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stunknown/blobservices/default", "00000000-0000-0000-0000-000000000001", "stunknown", "eastus2", "StorageRead", "GetBlobProperties", 0, "\"/stunknown/tc07-notier/mystery.tar\"", "https://stunknown.blob.core.windows.net/tc07-notier/mystery.tar", "200", "Success", 0.0, 0.0, "", "Invalid",
+    // TC09: Repeated Downloads (50 GiB downloaded 4 times = 200 GiB retrieval)
+    "TC09", 25.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "201", "Success", 50.0, 0.0, "Hot", "Invalid",
+    "TC09", 20.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "", "Invalid",
+    "TC09", 15.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "", "Invalid",
+    "TC09", 10.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "", "Invalid",
+    "TC09", 5.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/tc09-repeat/gold-image.wim\"", "https://sttestlrs.blob.core.windows.net/tc09-repeat/gold-image.wim", "200", "Success", 0.0, 50.0, "", "Invalid",
+    // TC11: Multiple Containers with identical filename ("shared-name.parquet")
+    "TC11A", 28.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestlrs/container-alpha/shared-name.parquet\"", "https://sttestlrs.blob.core.windows.net/container-alpha/shared-name.parquet", "201", "Success", 300.0, 0.0, "Hot", "Invalid",
+    "TC11B", 28.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestlrs/container-beta/shared-name.parquet\"",  "https://sttestlrs.blob.core.windows.net/container-beta/shared-name.parquet",  "201", "Success", 400.0, 0.0, "Cold", "Invalid",
+    "TC11B", 1.0,  "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestlrs/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestlrs", "eastus2", "StorageRead",  "GetBlob", 0, "\"/sttestlrs/container-beta/shared-name.parquet\"",  "https://sttestlrs.blob.core.windows.net/container-beta/shared-name.parquet",  "200", "Success", 0.0, 400.0, "", "Invalid",
+    // TC12: Incomplete Logging (Account stshortspan only has 2 days of logs)
+    "TC12", 2.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stshortspan/blobservices/default", "00000000-0000-0000-0000-000000000001", "stshortspan", "eastus2", "StorageWrite", "PutBlob", 0, "\"/stshortspan/short-logs/cold-candidate.bak\"", "https://stshortspan.blob.core.windows.net/short-logs/cold-candidate.bak", "201", "Success", 500.0, 0.0, "Hot", "Invalid",
+    "TC12", 0.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/stshortspan/blobservices/default", "00000000-0000-0000-0000-000000000001", "stshortspan", "eastus2", "StorageRead",  "GetBlobProperties", 0, "\"/stshortspan/short-logs/cold-candidate.bak\"", "https://stshortspan.blob.core.windows.net/short-logs/cold-candidate.bak", "200", "Success", 0.0, 0.0, "", "Invalid",
+    // TC14: Unsupported Destination Tier
+    "TC14_ZRS",  25.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestzrs/blobservices/default",  "00000000-0000-0000-0000-000000000001", "sttestzrs",  "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestzrs/tc14-zrs/zrs-no-archive.bak\"", "https://sttestzrs.blob.core.windows.net/tc14-zrs/zrs-no-archive.bak", "201", "Success", 500.0, 0.0, "Hot", "Invalid",
+    "TC14_PREM", 10.0, "/subscriptions/00000000-0000-0000-0000-000000000001/resourcegroups/rg-test/providers/microsoft.storage/storageaccounts/sttestprem/blobservices/default", "00000000-0000-0000-0000-000000000001", "sttestprem", "eastus2", "StorageWrite", "PutBlob", 0, "\"/sttestprem/tc14-prem/ssd-blob.vhd\"",    "https://sttestprem.blob.core.windows.net/tc14-prem/ssd-blob.vhd",    "201", "Success", 500.0, 0.0, "Premium", "Invalid"
+]
+| extend TimeGenerated = NowRef - totimespan(AgeDays * 1d),
+         ContentLengthHeader = tolong(ReqGiB * exp2(30)),
+         RequestBodySize = tolong(ReqGiB * exp2(30)),
+         ResponseBodySize = tolong(RespGiB * exp2(30));
+SyntheticStorageBlobLogs
+| summarize Rows = count(), TotalRequestGiB = sum(RequestBodySize) / exp2(30), TotalResponseGiB = sum(ResponseBodySize) / exp2(30) by ScenarioId, AccountName
+| order by ScenarioId asc

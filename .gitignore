@@ -1,0 +1,7 @@
+# Local planning & Copilot workspace instructions
+plan/
+.github/
+
+# Local release archives
+AzureStorageFinOpsWorkbook.zip
+AzureStorageFinOpsWorkbook/AzureStorageFinOpsWorkbook.zip
