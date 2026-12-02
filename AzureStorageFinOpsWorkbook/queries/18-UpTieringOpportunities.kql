@@ -59,7 +59,7 @@ let Scoped = RawEvents
          LogTierTs = iff(IsSuccess and isnotempty(AccessTier), TimeGenerated, datetime(1970-01-01)), LogTierVal = iff(IsSuccess and isnotempty(AccessTier), AccessTier, ""),
          DestTierTs = iff(IsSuccess and isnotempty(ExplicitBlobTier), TimeGenerated, datetime(1970-01-01)), DestTierVal = iff(IsSuccess and isnotempty(ExplicitBlobTier), ExplicitBlobTier, "");
 let Agg = Scoped
-| summarize
+| summarize hint.shufflekey = _ResourceId
     ReadOps = countif(IsSuccess and OperationName in ("GetBlob","QueryBlobContents","ReadFile","GetFileProperties","GetPathStatus","GetPathAccessControl")),
     WriteOps = countif(IsSuccess and OperationName in ("PutBlob","PutBlock","PutBlockList","CopyBlob","CreatePathFile","AppendFile","FlushFile","SetFileProperties")),
     OtherOps = countif(IsSuccess and OperationName in ("GetBlobProperties","GetBlobMetadata","GetBlobTags","SetBlobProperties","SetBlobMetadata","SetBlobTier")),

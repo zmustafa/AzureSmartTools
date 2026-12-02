@@ -30,12 +30,13 @@ A hidden Workbook parameter (`AccountMetadataCompact`) runs a native read-only A
 
 ---
 
-## 2. Performance & Scalability Design
+## 2. Enterprise Performance & Large-Estate Scalability Design
 
-1. **Early Time & Resource Predicate Pushdown**: Every KQL query filters `TimeGenerated between (WindowStart .. WindowEnd)` inside the `StorageBlobLogs` scan before string parsing or aggregation.
-2. **Lazy Tab Evaluation (`conditionalVisibility`)**: All 8 dashboard tabs use Workbook `conditionalVisibility` bound to `ActiveTab`, ensuring Azure Monitor only runs KQL queries for the active tab.
-3. **Join-Minimized Single-Pass Classification**: Operations are classified via inline KQL `case()` expressions and pricing is resolved via a single 3-row pivoted redundancy lookup rather than multi-way high-cardinality joins.
-4. **Decoupled Summary & Detail Caps**: Executive, Account, and Container totals aggregate the complete matching dataset before `take MaximumResults` is applied to blob detail grids, and Tab 5 displays an explicit truncation banner whenever `TotalMatchingBlobs > MaximumResults`.
+1. **Extent-Index Predicate Pushdown**: Every KQL query pushes `TimeGenerated`, `_SubscriptionId`, and `AccountName` / `_ResourceId` filters directly into the raw `StorageBlobLogs` scan before string normalization, allowing Kusto to prune irrelevant data shards without decompressing them.
+2. **Single-Scan `materialize()` + Distributed Shuffle (`hint.shufflekey`)**: All blob, container, and account metrics (including `PutBlock`/`AppendFile` session byte totals, non-blob `List` operations, log coverage spans, and SAS scrubbing counts) are computed in a **single** distributed `summarize hint.shufflekey = _ResourceId` pass wrapped in `materialize(...)`—eliminating secondary `StorageBlobLogs` self-joins, `parse_url()` JSON allocations, and pre-aggregation `url_decode()` calls.
+3. **Single-Query Tab Consolidation (`Merge/1.0`) & Lazy Tab Evaluation**: All 8 tabs use `conditionalVisibility` so only the active tab runs, and **Overview** consolidates all 5 executive visuals (KPI Tiles, Tier Distribution Table, Recommended Capacity Chart, Cost Breakdown Table, and Cost Chart) onto a **single** shared KQL query (`ov-master-engine`) via in-browser `Merge/1.0` projections.
+4. **High-Scale Parameter Bar (`10,000` Accounts & `200`-Metric Guard)**: Cascading parameter dropdowns use 7-day-bounded Kusto dictionary lookups (`summarize by _ResourceId` prior to string splitting), `AccountMetadataCompact` encodes up to `10,000` storage accounts keyed by `AccountName` with `broadcast` joins, and `MetricStorageAccounts` caps at the top `200` active accounts to stay within Azure Monitor Metrics batch limits.
+5. **Bounded `top` Before String Formatting**: Detail grids apply `top MaximumResults by ProjectedNetSavings desc` ($O(N \log K)$ heap) prior to constructing CLI remediation commands, rationale strings, and Portal URLs, while summary KPIs always reflect the complete matching dataset.
 
 ---
 

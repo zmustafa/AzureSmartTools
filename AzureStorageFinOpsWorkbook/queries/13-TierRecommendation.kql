@@ -88,13 +88,14 @@ let AccountSpan = RawEvents
 | extend RawSpanDays = todouble(datetime_diff('second', L, E)) / 86400.0
 | extend ObservationDays = max_of(NormalizationFloorDays, RawSpanDays);
 let Scoped = RawEvents
-| extend CleanKey = trim(@'["\s]+', ObjectKey), ParsedUri = parse_url(Uri)
-| extend ResTypeParam = tolower(tostring(ParsedUri.["Query Parameters"].restype)), FlushPositionBytes = tolong(ParsedUri.["Query Parameters"].position)
-| extend RawNoSlash = trim_start("/", CleanKey)
+| extend ResTypeParam = iff(Uri has "restype=container", "container", iff(Uri has "restype=filesystem", "filesystem", "")),
+         FlushPositionBytes = iff(OperationName == "FlushFile" and Uri has "position=", tolong(extract(@"position=(\d+)", 1, Uri)), long(0)),
+         k0 = iff(ObjectKey startswith '"', substring(ObjectKey, 1, max_of(0, strlen(ObjectKey) - 2)), ObjectKey)
+| extend RawNoSlash = iff(k0 startswith '/', substring(k0, 1), k0)
 | extend RelPath = iff(
     isnotempty(RawNoSlash) and isnotempty(AccountName) and tolower(RawNoSlash) startswith strcat(tolower(AccountName), "/"),
     substring(RawNoSlash, strlen(AccountName) + 1),
-    iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", tostring(ParsedUri.Path))))
+    iff(tolower(RawNoSlash) == tolower(AccountName), "", iff(isnotempty(RawNoSlash), RawNoSlash, trim_start("/", extract(@"^https?://[^/]+/([^?]*)", 1, Uri))))
 )
 | extend SlashIdx = indexof(RelPath, "/")
 | extend RawContainer = iff(SlashIdx < 0, RelPath, substring(RelPath, 0, SlashIdx)), RawBlob = iff(SlashIdx < 0, "", substring(RelPath, SlashIdx + 1))
@@ -122,7 +123,7 @@ let Scoped = RawEvents
     DestTierTs = iff(IsSuccess and isnotempty(ExplicitBlobTier), TimeGenerated, datetime(1970-01-01)),
     DestTierVal = iff(IsSuccess and isnotempty(ExplicitBlobTier), ExplicitBlobTier, "");
 let Agg = Scoped
-| summarize
+| summarize hint.shufflekey = _ResourceId
     SuccessfulOpCount = countif(IsSuccess),
     LastObservedRead = maxif(TimeGenerated, IsSuccess and BillingCategory == "Read"),
     LastObservedWrite = maxif(TimeGenerated, IsSuccess and BillingCategory == "Write"),
